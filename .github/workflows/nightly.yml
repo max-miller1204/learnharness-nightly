@@ -145,17 +145,16 @@ jobs:
       APPLE_API_KEY_ID: ${{ !inputs.dry_run && secrets.APPLE_API_KEY_ID || '' }}
       APPLE_API_ISSUER: ${{ !inputs.dry_run && secrets.APPLE_API_ISSUER || '' }}
 
-  release:
-    name: Publish
+  # This release's notes and its unsigned feed entry. Runs repo code with read
+  # access only; the signing job checks what it hands over.
+  feed:
+    name: Feed entry
     needs: [meta, bundle, desktop]
     if: needs.meta.outputs.skip != 'true' && !inputs.dry_run
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    concurrency:
-      group: nightly-feed
-      cancel-in-progress: false
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
       # The AI release notes read the PR descriptions of the range.
       pull-requests: read
     env:
@@ -168,6 +167,7 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
@@ -176,21 +176,24 @@ jobs:
           pattern: selfhost-*
           merge-multiple: true
           path: dist-selfhost
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: desktop-*
-          merge-multiple: true
-          path: dist-desktop
       - run: npm ci --ignore-scripts
       # Release notes (docs/specs/t3-style-updates.md, section 2): an AI
       # summary of the user-facing changes through OpenRouter (T3 Code's
       # approach), or the plain commit list when that fails. The items go into
-      # the release body and into latest.json, where the app reads them.
+      # the release body and into latest.json, where the app reads them. The
+      # previous feed's tag and notes count only when its signature verifies
+      # (docs/decisions/0001-signed-self-host-updates.md).
       - name: Previous tag and feed
         id: prev
         run: |
-          gh release download nightly -p latest.json -O previous-latest.json 2>/dev/null || echo '{}' > previous-latest.json
-          prev=$(node -p 'require("./previous-latest.json").tag ?? ""')
+          gh release download nightly -p latest.json -O previous-latest.json 2>/dev/null || rm -f previous-latest.json
+          gh release download nightly -p latest.json.sig -O previous-latest.json.sig 2>/dev/null || rm -f previous-latest.json.sig
+          prev=""
+          if [ -f previous-latest.json ] && info=$(node selfhost/scripts/verify-feed.ts previous-latest.json previous-latest.json.sig); then
+            prev=$(node -p 'JSON.parse(process.argv[1]).tag' "$info")
+          else
+            echo "::warning::The previous nightly feed is missing or doesn't verify, so its tag and notes are not used."
+          fi
           echo "tag=$prev" >> "$GITHUB_OUTPUT"
           echo "published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: AI release notes
@@ -232,11 +235,11 @@ jobs:
               echo "</details>"
               echo
             else
-              # A first nightly still folds a (short) list, so clients read the summary above as one.
+              # A nightly with no signed one before it still folds a (short) list, so clients read the summary above as one.
               echo "<details>"
               echo "<summary>Full changelog</summary>"
               echo
-              echo "The first nightly: there is no earlier one to compare with."
+              echo "There is no earlier signed nightly to compare with."
               echo
               echo "</details>"
               echo
@@ -250,8 +253,148 @@ jobs:
         env:
           PUBLISHED_AT: ${{ steps.prev.outputs.published_at }}
         run: |
+          mkdir -p feed
           node selfhost/scripts/make-feed.ts --version "$VERSION" --tag "$TAG" --sha "$SHA" --repo "$GITHUB_REPOSITORY" \
-            --dir dist-selfhost --published-at "$PUBLISHED_AT" --notes notes.json --previous previous-latest.json > dist-selfhost/latest.json
+            --dir dist-selfhost --published-at "$PUBLISHED_AT" --notes notes.json \
+            --previous previous-latest.json --previous-signature previous-latest.json.sig > feed/latest.json
+          cp notes.md feed/notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: feed-unsigned
+          path: feed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signs latest.json (docs/decisions/0001-signed-self-host-updates.md). The
+  # only job that holds FEED_SIGNING_KEY, in the `release-signing` environment
+  # (deployments from main only). It checks out nothing, runs no repo or build
+  # code and reads no release data: its inputs are this run's archives and feed
+  # entry, and it recomputes every archive's SHA-256 before it signs. The
+  # signed bytes add signedAt and track. tests/nightly-workflow.test.ts holds
+  # this job to that.
+  sign:
+    name: Sign feed
+    needs: [meta, bundle, feed]
+    if: needs.meta.outputs.skip != 'true' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-signing
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: selfhost-*
+          merge-multiple: true
+          path: archives
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed-unsigned
+          path: unsigned
+      - name: Check every archive hash and sign latest.json
+        env:
+          FEED_SIGNING_KEY: ${{ secrets.FEED_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          SHA: ${{ needs.meta.outputs.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          node <<'EOF'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { VERSION, TAG, SHA, REPOSITORY, FEED_SIGNING_KEY } = process.env;
+          const die = (message) => { console.log(`::error::${message}`); process.exit(1); };
+          if (!FEED_SIGNING_KEY) die("FEED_SIGNING_KEY is not set in the release-signing environment.");
+          if (!/^\d+\.\d+\.\d+-nightly\.\d{8}\.\d+$/.test(VERSION) || TAG !== `v${VERSION}` || !/^[0-9a-f]{40}$/.test(SHA)) die("This run's version, tag or commit is malformed.");
+          const raw = fs.readFileSync("unsigned/latest.json");
+          if (raw.length > 1024 * 1024) die("latest.json is larger than 1 MiB.");
+          const input = JSON.parse(raw.toString("utf8"));
+          if (input === null || typeof input !== "object" || Array.isArray(input)) die("latest.json is not an object.");
+          if (input.version !== VERSION || input.tag !== TAG || input.sha !== SHA) die("latest.json does not name this run's version, tag and commit.");
+          if (input.assets === null || typeof input.assets !== "object" || Array.isArray(input.assets)) die("latest.json has no assets.");
+          if (input.notes !== undefined && !Array.isArray(input.notes)) die("latest.json's notes are not a list.");
+          // Every archive this run built, and nothing else, with its hash recomputed here.
+          const built = fs.readdirSync("archives").filter((name) => name.endsWith(".tar.gz"));
+          const listed = new Set();
+          for (const [arch, asset] of Object.entries(input.assets)) {
+            const name = `learnharness-${VERSION}-${arch}.tar.gz`;
+            if (asset === null || typeof asset !== "object" || asset.url !== `https://github.com/${REPOSITORY}/releases/download/${TAG}/${name}`) die(`${arch}: unexpected archive URL.`);
+            if (!built.includes(name)) die(`${arch}: ${name} was not built in this run.`);
+            const actual = crypto.createHash("sha256").update(fs.readFileSync(path.join("archives", name))).digest("hex");
+            if (asset.sha256 !== actual) die(`${arch}: latest.json names ${asset.sha256}, but this run built ${actual}.`);
+            listed.add(name);
+          }
+          if (listed.size === 0) die("latest.json lists no archives.");
+          for (const name of built) if (!listed.has(name)) die(`${name} was built in this run but latest.json does not list it.`);
+          // Only the known fields, with signedAt and track before assets (install.sh reads the top-level fields there).
+          const { version, tag, sha, publishedAt, launcherProtocol, minLauncherProtocol, assets, notes } = input;
+          const feed = { version, tag, sha, publishedAt, signedAt: new Date().toISOString(), track: "nightly", launcherProtocol, minLauncherProtocol, assets, notes };
+          const bytes = Buffer.from(`${JSON.stringify(feed, null, 2)}\n`);
+          const key = crypto.createPrivateKey(FEED_SIGNING_KEY);
+          if (key.asymmetricKeyType !== "ed25519") die("FEED_SIGNING_KEY is not an Ed25519 key.");
+          const publicKey = crypto.createPublicKey(key);
+          const keyId = crypto.createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex").slice(0, 16);
+          const signature = crypto.sign(null, bytes, key);
+          if (!crypto.verify(null, bytes, publicKey, signature)) die("The new signature does not verify.");
+          fs.mkdirSync("signed");
+          fs.writeFileSync("signed/latest.json", bytes);
+          fs.writeFileSync("signed/latest.json.sig", `ed25519 ${keyId} ${signature.toString("base64")}\n`);
+          console.log(`Signed latest.json for ${VERSION} (${listed.size} archives) with key ${keyId}.`);
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: feed-signed
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish
+    needs: [meta, bundle, desktop, feed, sign]
+    if: needs.meta.outputs.skip != 'true' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: nightly-feed
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      SHA: ${{ needs.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: selfhost-*
+          merge-multiple: true
+          path: dist-selfhost
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist-desktop
+      # latest.json and latest.json.sig, as the signing job wrote them.
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed-signed
+          path: dist-selfhost
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed-unsigned
+          path: feed-unsigned
+      - run: npm ci --ignore-scripts
+      # Nothing touches a release until the signature verifies with the keys installs trust.
+      - name: The signed feed verifies with the trusted keys
+        run: node selfhost/scripts/verify-feed.ts dist-selfhost/latest.json dist-selfhost/latest.json.sig --version "$VERSION" --tag "$TAG"
       - name: Stage or resume one draft for this commit
         id: draft
         run: |
@@ -265,7 +408,7 @@ jobs:
           fi
           if [ "$count" = 0 ]; then
             gh release create "$TAG" --target "$SHA" --draft --prerelease --latest=false \
-              --title "LearnHarness Nightly $VERSION (${SHA::12})" --notes-file notes.md
+              --title "LearnHarness Nightly $VERSION (${SHA::12})" --notes-file feed-unsigned/notes.md
             draft_id=$(gh release view "$TAG" --json databaseId --jq '.databaseId')
           else
             if ! draft_id=$(jq -er --arg sha "$SHA" \
@@ -273,7 +416,7 @@ jobs:
               echo "::error::$TAG already exists and is not a draft prerelease for $SHA."
               exit 1
             fi
-            gh release edit "$TAG" --notes-file notes.md
+            gh release edit "$TAG" --notes-file feed-unsigned/notes.md
           fi
           if git show-ref --verify --quiet "refs/tags/$TAG" && [ "$(git rev-parse "$TAG^{commit}")" != "$SHA" ]; then
             echo "::error::$TAG already points at a different commit"
@@ -288,6 +431,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > draft.json
           node scripts/verify-nightly.ts "$VERSION" "$SHA" "$GITHUB_REPOSITORY" dist-desktop dist-selfhost draft.json
           gh release edit "$TAG" --draft=false --prerelease --latest=false
+      # install.sh carries the trusted keys, stamped from selfhost/src/trusted-keys.ts.
+      # The signature goes up with the feed; installs read the pair again once
+      # if they catch one replaced before the other.
       - name: Point the `nightly` feed at it
         run: |
           if ! gh release view nightly >/dev/null 2>&1; then
@@ -295,8 +441,10 @@ jobs:
               --title "Nightly feed (install.sh + latest.json)" \
               --notes "Fixed release for the installer and update feed. Builds live in the v*-nightly.* prereleases. See docs/self-hosting.md."
           fi
-          cp selfhost/install.sh dist-selfhost/install.sh
-          gh release upload nightly dist-selfhost/latest.json dist-selfhost/install.sh --clobber
+          mkdir -p pointer
+          cp dist-selfhost/latest.json dist-selfhost/latest.json.sig pointer/
+          node selfhost/scripts/stamp-install.ts > pointer/install.sh
+          gh release upload nightly pointer/latest.json pointer/latest.json.sig pointer/install.sh --clobber
       - name: Prune beyond the newest 30 nightlies
         run: |
           gh release list --limit 1000 --exclude-drafts --json tagName,publishedAt --jq '[.[] | select(.tagName | test("^v.*-nightly\\."))] | sort_by(.publishedAt) | reverse | .[30:] | .[].tagName' |

@@ -91,9 +91,9 @@ describe("versions and feed", () => {
 			fs.writeFileSync(path.join(dir, "previous.json"), JSON.stringify({ version: V("20261116", 1), notes: [{ version: V("20261116", 1), publishedAt: "s", items: ["older"] }] }));
 			const script = path.join(import.meta.dirname, "..", "scripts", "make-feed.ts");
 			const out = execFileSync(process.execPath, [script, "--version", version, "--tag", `v${version}`, "--sha", "abc", "--repo", "o/r", "--dir", dir,
-				"--notes", path.join(dir, "notes.json"), "--previous", path.join(dir, "previous.json")], { encoding: "utf8" });
+				"--notes", path.join(dir, "notes.json"), "--previous", path.join(dir, "previous.json")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 			const feed = parseFeed(JSON.parse(out));
-			assert.deepEqual(feed.notes?.map((n) => n.version), [version, V("20261116", 1)]);
+			assert.deepEqual(feed.notes?.map((n) => n.version), [version], "an unsigned previous feed's notes are dropped (feed-publishing.test.ts carries a signed one's)");
 			const bare = execFileSync(process.execPath, [script, "--version", version, "--tag", `v${version}`, "--sha", "abc", "--repo", "o/r", "--dir", dir,
 				"--previous", path.join(dir, "missing.json")], { encoding: "utf8" });
 			assert.deepEqual(parseFeed(JSON.parse(bare)).notes, [], "no notes and no previous feed: an empty history");
