@@ -409,7 +409,6 @@ async function installCommand(flags: Flags): Promise<void> {
 	const home = lhHome();
 	if (!isExactVersion(RUNNING_VERSION)) fail("__install must run from an installed version folder.");
 	const version = RUNNING_VERSION;
-	writeFileDurably(versionPaths(home, version).complete, `${version}\n`);
 	if (typeof flags.feed === "string" && typeof flags.signature === "string" && typeof flags.archive === "string") {
 		const arch = currentArch() ?? fail("this platform has no self-hosted builds");
 		try {
@@ -420,6 +419,7 @@ async function installCommand(flags: Flags): Promise<void> {
 			fail(`not installing ${version}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
+	writeFileDurably(versionPaths(home, version).complete, `${version}\n`);
 	const state = readState(home);
 	if (!state) {
 		writeState(home, { protocol: 1, activeVersion: version, badVersions: [] });

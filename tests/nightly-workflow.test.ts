@@ -147,7 +147,7 @@ describe("the signing script", () => {
 		fs.writeFileSync(path.join(dir, "unsigned", "latest.json"), JSON.stringify(feed, null, 2));
 		return spawnSync(process.execPath, [], {
 			cwd: dir, input: signingScript(), encoding: "utf8",
-			env: { PATH: process.env.PATH ?? "", FEED_SIGNING_KEY: key, VERSION, TAG, SHA, REPOSITORY },
+			env: { PATH: process.env.PATH ?? "", NODE_ENV: "test", FEED_SIGNING_KEY: key, VERSION, TAG, SHA, REPOSITORY },
 		});
 	};
 

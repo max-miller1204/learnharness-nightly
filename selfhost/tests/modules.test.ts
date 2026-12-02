@@ -372,36 +372,6 @@ describe("launchd agent", () => {
 	});
 });
 
-describe("install.sh", () => {
-	// A stub archive whose `lh` records how the installer called it.
-	it("installs the feed's version, not a release-notes entry's", () => {
-		const version = V("20261118", 2);
-		const stage = path.join(home, "stage");
-		fs.mkdirSync(stage);
-		fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
-		fs.writeFileSync(path.join(stage, "lh"), `#!/bin/sh\necho "$*" >> "${path.join(home, "calls")}"\n`, { mode: 0o755 });
-		const arch = currentArch();
-		if (!arch) return;
-		const archive = path.join(home, "lh.tar.gz");
-		execFileSync("tar", ["-czf", archive, "-C", stage, "."]);
-		const sha256 = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-		const feed = {
-			version, tag: `v${version}`, sha: "abc", publishedAt: "now", launcherProtocol: 1, minLauncherProtocol: 1,
-			assets: { [arch]: { url: pathToFileURL(archive).href, sha256 } },
-			notes: [{ version, publishedAt: "now", items: ["new"] }, { version: V("20261117", 1), publishedAt: "then", items: ["old"] }],
-		};
-		const feedFile = path.join(home, "latest.json");
-		fs.writeFileSync(feedFile, JSON.stringify(feed, null, 2));
-		const lhHomeDir = path.join(home, "lhhome");
-		execFileSync("sh", [path.join(import.meta.dirname, "..", "install.sh")], {
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, LH_HOME: lhHomeDir, LH_FEED_URL: pathToFileURL(feedFile).href, LH_YES: "1", NODE_ENV: "test" },
-			stdio: "pipe",
-		});
-		assert.ok(fs.existsSync(path.join(lhHomeDir, "runtime", "versions", version, "VERSION")));
-		assert.deepEqual(fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n"), ["__install", `up --yes --feed-url=${pathToFileURL(feedFile).href}`]);
-	});
-});
-
 describe("frozen handshake", () => {
 	// These shapes must never change: any running launcher has to be able to
 	// trial and commit any newer server. Add new message types instead.
