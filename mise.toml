@@ -1,0 +1,19 @@
+# Project commands: `mise run <task> [-- args]`. Arguments after the task
+# name go to the script.
+
+# Signed self-host updates (docs/decisions/0001-signed-self-host-updates.md).
+[tasks."feed:keys"]
+description = "Make throwaway test keys for the feed fixture and test builds"
+run = "node selfhost/scripts/feed-fixture.ts keys"
+
+[tasks."feed:publish"]
+description = "Publish a fixture release: --version V [--case signed|spare|unsigned|unknown-key|hash-rewritten|archive-swapped|preview|stale] [--archives DIR] [--pointer]"
+run = "node selfhost/scripts/feed-fixture.ts publish"
+
+[tasks."feed:serve"]
+description = "Serve the fixture releases over local HTTPS, laid out like GitHub releases"
+run = "node selfhost/scripts/feed-fixture.ts serve"
+
+[tasks."selfhost:test-build"]
+description = "Build a self-host archive that trusts the fixture's test keys: --keys FILE --version V --out DIR"
+run = "node selfhost/scripts/test-build.ts"

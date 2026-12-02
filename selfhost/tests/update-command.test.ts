@@ -34,6 +34,8 @@ let answer: { status: string; version: string | null; message: string | null };
 /** The HTTP status of the update routes' answers, and whether /api/health answers. */
 let routeStatus = 200;
 let healthy = true;
+/** Whether the stand-in server says it checks update signatures (null: a server from before, which doesn't say). */
+let serverChecks: boolean | null = true;
 /** A refusal's body, as JSON text. */
 let refusal = JSON.stringify({ error: "Cross-site requests to LearnHarness are not allowed." });
 let feedFile: string;
@@ -49,12 +51,13 @@ beforeEach(async () => {
 	posts = [];
 	routeStatus = 200;
 	healthy = true;
+	serverChecks = true;
 	refusal = JSON.stringify({ error: "Cross-site requests to LearnHarness are not allowed." });
 	server = http.createServer((request, response) => {
 		response.setHeader("Content-Type", "application/json");
 		if (request.url === "/api/health") {
 			if (!healthy) { response.statusCode = 500; return response.end("{}"); }
-			return response.end(JSON.stringify({ ok: true, selfhost: true, idle: true, version: "0.6.1-nightly.20261120.1" }));
+			return response.end(JSON.stringify({ ok: true, selfhost: true, idle: true, version: "0.6.1-nightly.20261120.1", ...(serverChecks === null ? {} : { feedSignatures: serverChecks ? 1 : 0 }) }));
 		}
 		posts.push(`${request.method} ${request.url} ${/^Bearer \S+$/.test(request.headers.authorization ?? "") ? "bearer" : "none"}`);
 		response.statusCode = routeStatus;
@@ -74,7 +77,7 @@ afterEach(async () => {
 
 // Asynchronous, so the stand-in server in this process can answer.
 const run = (...args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
-	execFile(process.execPath, [LH, ...args], { encoding: "utf8", env: { ...process.env, LH_HOME: home }, timeout: 60_000 }, (error, stdout, stderr) => {
+	execFile(process.execPath, [LH, ...args], { encoding: "utf8", env: { ...process.env, LH_HOME: home, LH_SERVICE_NAME: "lh-test-update-command" }, timeout: 60_000 }, (error, stdout, stderr) => {
 		resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr });
 	});
 });
@@ -175,5 +178,17 @@ describe("lh update", () => {
 		const lines = (await lh("update")).trimEnd().split("\n");
 		assert.match(lines[1] ?? "", /^Warning: The newest signed update feed is 8 days old/);
 		assert.equal(lines[2], `available ${NEXT}`);
+	});
+});
+
+describe("lh status", () => {
+	it("says whether the server and the launcher check update signatures, and which keys the launcher trusts", async () => {
+		const lines = (await lh("status")).split("\n");
+		const server = lines.findIndex((line) => line.startsWith("Server:"));
+		assert.equal(lines[server + 1], "           checks update signatures");
+		const launcher = lines.find((line) => line.startsWith("Signatures:")) ?? "";
+		assert.match(launcher, /^Signatures: this launcher checks update signatures; it trusts current \([0-9a-f]{16}\) and spare \([0-9a-f]{16}\)\.$/);
+		serverChecks = null;
+		assert.ok((await lh("status")).includes("           doesn't check update signatures (a version from before they were checked)"));
 	});
 });

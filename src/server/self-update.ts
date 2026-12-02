@@ -37,7 +37,7 @@ import { listChats } from "./chats.ts";
 import { compactionInFlight } from "./compaction.ts";
 import { activityFeed } from "./observability.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
-import { ENV, parseParentMessage, type ChildMessage } from "../../selfhost/src/protocol.ts";
+import { ENV, FEED_SIGNATURES, parseParentMessage, type ChildMessage } from "../../selfhost/src/protocol.ts";
 import { staleFeedWarning } from "../../selfhost/src/feed-signature.ts";
 import {
 	compareVersions,
@@ -618,7 +618,7 @@ export function publicUpdateState(state: SelfUpdateState): SelfUpdateState {
 
 /** GET /api/health: what the launcher's health check and `lh status` read.
  *  `details` (a signed-in or paired caller) includes update error text. */
-export function healthSnapshot({ details = false }: { details?: boolean } = {}): { ok: true; version: string; selfhost: boolean; idle: boolean; update: SelfUpdateState } {
+export function healthSnapshot({ details = false }: { details?: boolean } = {}): { ok: true; version: string; selfhost: boolean; idle: boolean; feedSignatures: number; update: SelfUpdateState } {
 	const updater = selfUpdater();
 	const update = updater.state();
 	return {
@@ -626,6 +626,8 @@ export function healthSnapshot({ details = false }: { details?: boolean } = {}):
 		version: process.env.LH_VERSION ?? "",
 		selfhost: selfhostEnabled(),
 		idle: healthIdle(appIsIdle(), updater.busy()),
+		// This server refuses updates without a trusted feed signature (docs/decisions/0001-signed-self-host-updates.md).
+		feedSignatures: FEED_SIGNATURES,
 		update: details ? update : publicUpdateState(update),
 	};
 }

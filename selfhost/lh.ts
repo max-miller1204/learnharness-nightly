@@ -25,7 +25,7 @@ import { appendLog, boundLog, LOG_CHECK_INTERVAL_MS } from "./src/logs.ts";
 import { clearMarker, lockIsHeld, markerExists, tryAcquireLock, writeMarker, type Lock } from "./src/locks.ts";
 import { layout, lhHome, versionPaths } from "./src/paths.ts";
 import { LAUNCHER_PROTOCOL } from "./src/protocol.ts";
-import { staleFeedWarning } from "./src/feed-signature.ts";
+import { staleFeedWarning, trustedFeedKeys } from "./src/feed-signature.ts";
 import {
 	activationProblem,
 	compareVersions,
@@ -530,10 +530,12 @@ async function statusCommand(): Promise<void> {
 	if (h) {
 		const update = h.update as { status?: string; version?: string | null; message?: string | null } | undefined;
 		out(`Server:    ${h.ok ? "healthy" : "unhealthy"}${h.version ? `, version ${h.version}` : ""}, ${h.idle ? "idle" : "busy"}`);
+		if (h.ok) out(`           ${(h.feedSignatures ?? 0) >= 1 ? "checks update signatures" : "doesn't check update signatures (a version from before they were checked)"}`);
 		if (update?.status) out(`Updates:   ${update.status}${update.version ? ` ${update.version}` : ""}${update.message ? `: ${update.message}` : ""}`);
 	} else {
 		out("Server:    not answering");
 	}
+	out(`Signatures: this launcher checks update signatures; it trusts ${trustedFeedKeys().map((key) => `${key.name} (${key.id})`).join(" and ")}.`);
 	for (const url of urls(config)) out(`URL:       ${url}`);
 }
 
