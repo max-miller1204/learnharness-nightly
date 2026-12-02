@@ -8,11 +8,11 @@ Because the server runs as you, on your machine, everything the desktop app can 
 
 ## Requirements
 
-- Linux on x86_64 or aarch64 (Raspberry Pi and ARM servers work) with systemd (user services), `curl`, `tar` and `sha256sum`.
-- Or macOS on Apple silicon (M1 or newer). Intel Macs aren't supported. Everything needed ships with macOS.
+- Linux on x86_64 or aarch64 (Raspberry Pi and ARM servers work) with systemd (user services), `curl`, `tar`, `sha256sum`, and OpenSSL 3 (the `openssl` package) or Node.js for the installer's signature check.
+- Or macOS on Apple silicon (M1 or newer). Intel Macs aren't supported. The installer's signature check needs OpenSSL 3 (`brew install openssl@3`; macOS's own `openssl` can't check Ed25519 signatures) or Node.js.
 - Optional: Chrome or Chromium for demo verification, Tailscale for access from other devices, the Claude Code CLI for that provider.
 
-Nothing else: each version ships its own Node 26.
+Nothing else: each version ships its own Node 26, and updates check signatures with it.
 
 ## Install
 
@@ -20,7 +20,7 @@ Nothing else: each version ships its own Node 26.
 curl -fsSL https://github.com/max-miller1204/learnharness-nightly/releases/download/nightly/install.sh | sh
 ```
 
-The installer picks your CPU's build, checks its SHA-256 against the release, unpacks it and runs `lh up`, which asks a few questions:
+The installer reads the update feed, checks its signature against the keys built into the installer, picks your CPU's build, checks its SHA-256 against the signed feed, unpacks it and runs `lh up`, which asks a few questions:
 
 - whether to expose the server on your tailnet with Tailscale Serve,
 - on Linux, whether to keep it running when you log out (`loginctl enable-linger`).
@@ -62,10 +62,23 @@ The same installer and commands work on a Mac. The differences:
 
 Updates are offered on their own, and download and install only when you say so (the T3 Code model; see [the spec](specs/t3-style-updates.md)).
 
+Every update is signed. The nightly signs the update feed with a key only its signing job holds, and your install trusts two keys built into it. Nothing is staged or switched to unless the feed's signature verifies and the archive matches the hash the feed signs ([decision](decisions/0001-signed-self-host-updates.md)). A refused update says why in Settings → General, `lh update` and `lh status`: `Update refused (<reason>): ...`, where the reason is one of:
+
+| Reason | Meaning |
+| --- | --- |
+| no signature | The feed has no `latest.json.sig`. |
+| unknown key | The feed is signed by a key this install doesn't trust. |
+| bad signature | The feed was changed after it was signed. |
+| hash mismatch | The archive isn't the one the signed feed names. |
+| preview version | The feed names a PR preview; only `lh preview` runs those. |
+| malformed | The feed or signature is broken, too large, or signed more than a day ahead of this machine's clock (check the clock). |
+
+If the newest signed feed is more than 7 days old, Settings and `lh update` warn that updates may be blocked. Updates still install; the warning means no newer signed nightly has reached this install.
+
 1. **The server checks** for a new nightly 15 seconds after it starts (or after an update) and every 4 hours. There is no setting to turn this off. A newer version is offered, not downloaded: the round button at the right of the sidebar's Settings row becomes a download button, and Settings → General's button reads **Download**. Hover either to read what changed. The sidebar button checks when you click it; so does Settings' button, whose label follows the state (**Check for Updates**, **Checking…**, **Up to Date**, **Download**, **Downloading…**, **Install**). A newer nightly that appears while one is offered or ready replaces it.
 2. **It downloads only when you click Download** (the sidebar button or Settings). If the download fails, the offer stays and the button says so; click it to try again.
 3. **It installs only when you click Install** (the sidebar button, Settings, or `lh update --now`). It asks you first, since the restart interrupts running chat turns and jobs. Install checks once more for a newer build and downloads it first if there is one. `lh update --now` downloads and installs in one step. Nothing installs on its own.
-4. **The launcher switches versions safely.** Before stopping anything it refuses an update that isn't newer, isn't fully downloaded, failed before, or doesn't leave room for a data snapshot (the old server keeps running and Settings shows why). Then it copies your data to a snapshot, starts the new version as a trial, and keeps it only once the new server reports it's ready.
+4. **The launcher switches versions safely.** Before stopping anything it refuses an update that isn't newer, isn't fully downloaded, wasn't verified against a trusted signature, failed before, or doesn't leave room for a data snapshot (the old server keeps running and Settings shows why). Then it copies your data to a snapshot, starts the new version as a trial, and keeps it only once the new server reports it's ready.
 5. **A failed trial rolls back by itself.** If the new version exits, misbehaves or isn't ready within 30 minutes, the launcher restores the snapshot, marks that version so it isn't retried, and goes back to the old one. A warning button in the sidebar explains what happened; clicking it dismisses it on every device.
 6. **Open tabs.** After an update the same sidebar button reads "Updated to X. Click to reload." A tab never reloads on its own; if a message box has unsent text, it asks first.
 7. **What's new.** The first time the app opens after an update, a "What's new in X" popup lists the changes since the version you last saw. Closing it on any device clears it on all of them.
@@ -89,6 +102,8 @@ The launcher itself also updates by itself. An old launcher keeps working with n
 
 `lh rollback` (or `lh use <version>`) switches versions through the same trial. It asks whether to also restore your data from just before that version was replaced; the default is no, because restoring discards everything since.
 
+Both refuse a version with no record of a verified signature: one installed before installs checked signatures, or a preview. `--allow-unverified` switches to it anyway and prints a warning, since that runs code nothing has verified. The launcher's own rollback after a failed update doesn't need it.
+
 ### Full manual recovery copy
 
 Uploaded attachments live in `$LH_HOME/attachments`, beside `$LH_HOME/userdata`. Automatic rollback and `lh restore` restore the chat records in `userdata` and leave attachment bytes in place. Deleting a chat can remove its uploaded files. Restoring an older snapshot can bring back their filenames with an unavailable status.
@@ -103,7 +118,7 @@ PR previews are built for Linux x64 and arm64. A PR with a preview build has a b
 lh preview 123
 ```
 
-It downloads PR #123's build, checks its SHA-256 and runs it in the foreground beside your server: port 3775 (`--port N`), plus `https://<machine>:8444` when Tailscale is on, with a pairing link and QR code. It has its own folder (`~/.learnharness/previews/pr-123/`) with fresh, empty data: none of your learning data, saved API keys or `service.env`. The Claude Code provider still works, through this machine's `claude` login. It never offers updates. **Ctrl+C stops it and deletes its folder**; your real server, its data and its updates are never touched. `lh preview` needs a launcher from a version that has it, so update first if `lh` says the command is unknown.
+It downloads PR #123's build, checks its SHA-256 and runs it in the foreground beside your server. Previews are not signed: it says it runs unverified code from that PR, vouched for only by a SHA-256 from the same release. It listens on port 3775 (`--port N`), plus `https://<machine>:8444` when Tailscale is on, with a pairing link and QR code. It has its own folder (`~/.learnharness/previews/pr-123/`) with fresh, empty data: none of your learning data, saved API keys or `service.env`. The Claude Code provider still works, through this machine's `claude` login. It never offers updates. **Ctrl+C stops it and deletes its folder**; your real server, its data and its updates are never touched. `lh preview` needs a launcher from a version that has it, so update first if `lh` says the command is unknown.
 
 ## Signing in (pairing)
 
@@ -145,6 +160,7 @@ This runs `tailscale serve --bg --https=8443 http://127.0.0.1:3774`. Open `https
   runtime/
     service-state.json        active / previous version, last update and its outcome
     versions/<version>/       one self-contained build each; the newest 3 are kept
+      .feed-verified          the signed feed this version was verified against (key, hashes, times)
   userdata/
     config.json               lh's settings: port, Tailscale, Chrome path
     data/                     your learning data (LH_DATA_DIR)
@@ -169,6 +185,8 @@ Every LearnHarness server, including `npm start`, `npm run dev` and the desktop 
 
 - `lh status` first, then `lh logs update` for update decisions and `lh logs server` for the app itself.
 - "Not enough disk space to back up your data": free some space; the update retries on the next check.
+- "Update refused (...)": see the reasons under [Updates](#updates). `lh status` shows whether the server and the launcher check signatures, and which keys the launcher trusts.
+- "install.sh: checking the update signature needs OpenSSL 3 or Node.js": install one (above) and run the installer again.
 - "No Chrome or Chromium found": install one (for example `sudo apt install chromium`, or Google Chrome on a Mac) and run `lh up` again, or pass `--chrome-path`.
 - On a Mac, `launchctl print gui/$(id -u)/com.learnharness.server` shows what launchd thinks of the service.
 - The service won't start below 64 MB of free disk space; it retries every 30 seconds.
@@ -176,6 +194,21 @@ Every LearnHarness server, including `npm start`, `npm run dev` and the desktop 
 
 ## How releases are built
 
-`.github/workflows/nightly.yml` runs after CI passes on a push to `main` (CI covers typecheck, tests, lint and the launcher tests) and builds that exact commit: a native build on linux-x64, linux-arm64 and macOS (Apple silicon) runners, the same build-server gates as the desktop release, and a boot test of each assembled archive with its own bundled Node. Only if everything passes does it publish a prerelease `v<version>-nightly.<date>.<run>` and point the fixed `nightly` release's `latest.json` at it. `feed-check.yml` re-verifies that pointer after every nightly and once a day. The newest 30 nightlies are kept.
+`.github/workflows/nightly.yml` runs after CI passes on a push to `main` (CI covers typecheck, tests, lint and the launcher tests) and builds that exact commit: a native build on linux-x64, linux-arm64 and macOS (Apple silicon) runners, the same build-server gates as the desktop release, and a boot test of each assembled archive with its own bundled Node. Only if everything passes does a separate job in the `release-signing` environment sign the feed: it runs no repo code, recomputes every archive's hash from that run's builds and signs `latest.json` (`latest.json.sig`). Then the nightly publishes a prerelease `v<version>-nightly.<date>.<run>` and points the fixed `nightly` release's `latest.json`, `latest.json.sig` and `install.sh` at it. `feed-check.yml` re-verifies that pointer after every nightly and once a day, and only ever promotes a feed whose signature verifies. The newest 30 nightlies are kept.
 
 A manual run with **dry run** checked builds and tests any branch and publishes nothing; its archives are the run's artifacts. Set the repository variable `PAUSE_NIGHTLY=true` to stop publishing.
+
+## Testing signed updates
+
+The feed fixture and a test-key build let you try every refusal on a throwaway install without touching GitHub or a real one. Everything here trusts throwaway keys that only these tools make; a shipped build never does.
+
+```sh
+mise run feed:keys                       # data/jobs/feed-fixture/test-keys.json
+mise run selfhost:test-build -- --keys data/jobs/feed-fixture/test-keys.json \
+  --version 0.7.0-nightly.20261201.1 --out data/jobs/feed-fixture/builds   # build A; repeat for B and C
+mise run feed:publish -- --version 0.7.0-nightly.20261201.1 --archives data/jobs/feed-fixture/builds --pointer
+mise run feed:serve                      # https://localhost:8443/fixture/learnharness/releases/download/...
+```
+
+Each version is its own build, because the version is built into the server. `feed:publish` takes `--case` (`signed`, `spare`, `unsigned`, `unknown-key`, `hash-rewritten`, `archive-swapped`, `preview` with a `-preview.` version, or `stale` with `--days-old N`), writes that release, and with `--pointer` also points the fixture's `nightly` at it with an `install.sh` stamped with the test keys. Without `--archives` it packs a launcher-only archive, enough for `install.sh`, staging and `lh update`, but with no server to start. `feed:serve` prints the feed URL, the self-signed certificate to trust (`CURL_CA_BUNDLE` for curl and `install.sh`, `NODE_EXTRA_CA_CERTS` for Node; for the server, put `NODE_EXTRA_CA_CERTS=...` in `service.env`) and an install command. Use a throwaway `LH_HOME` and `LH_SERVICE_NAME` for the test install. `--base-url file://<fixture dir>` publishes releases that need no server.
+

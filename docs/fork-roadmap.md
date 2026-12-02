@@ -85,19 +85,7 @@ One structural rule carries over to every entry: **the launcher stays a separate
 
 ### 18. Signed releases
 
-**Why.** `release.ts` checks each download's SHA-256 against `latest.json`, but both come from the same GitHub release. Anyone who can change the release can change both.
-
-**Decided.** The first release uses SHA-256 only.
-
-**Proposed design (not approved).** Pick one of two options:
-- Sign `latest.json` and the tarballs with an Ed25519 key kept in CI secrets. `release.ts` and `install.sh` carry the public key and refuse anything unsigned.
-- Use GitHub build provenance (`actions/attest-build-provenance`) and verify with `gh attestation verify`, which needs `gh` on the host.
-
-Key rotation would ship a new public key inside a release signed by the old one.
-
-**Open questions.** Which option? Is depending on `gh` on the host acceptable? What's the recovery plan if the key is lost?
-
-**Touches core.** Small (`release.ts`, shared by the server and launcher).
+Decided in [docs/decisions/0001-signed-self-host-updates.md](decisions/0001-signed-self-host-updates.md): the nightly signs the self-host update feed with an Ed25519 key held only by its `release-signing` job, and installs, `install.sh` included, refuse anything without a valid signature from a trusted key ([INV-UPDATE-1](invariants.md#inv-update-1)).
 
 ---
 

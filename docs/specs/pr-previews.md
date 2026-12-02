@@ -8,7 +8,7 @@ Already decided by the owner (2026-11-17): previews run on fresh, empty data. Th
 
 ## What a preview is
 
-- **A build attached to the PR.** One prerelease per PR, tag `preview-pr-<N>`, holding the linux-x64 and linux-arm64 archives, their `.sha256` files and the preview's own `latest.json`. Each new build replaces it. It never touches the `nightly` release's `latest.json`, so installs never see or offer it (T3 Code's manual-only preview channel).
+- **A build attached to the PR.** One prerelease per PR, tag `preview-pr-<N>`, holding the linux-x64 and linux-arm64 archives, their `.sha256` files and the preview's own `latest.json`. Each new build replaces it. It never touches the `nightly` release's `latest.json`, so installs never see or offer it (T3 Code's manual-only preview channel). Normal updates also refuse any preview version a feed names, and previews are not signed ([decision](../decisions/0001-signed-self-host-updates.md)).
 - **Version** `<package version>-preview.<YYYYMMDD>.<run>`, the nightly's shape with `preview` in place of `nightly`, so the launcher's existing version, download and checksum code handles it unchanged.
 - **Prerelease, not a draft.** T3 keeps previews as drafts, but a draft can only be downloaded with a token and the server has none.
 
