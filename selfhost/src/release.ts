@@ -12,6 +12,19 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	checkSignedAt,
+	checkUpdateTrack,
+	FEED_MAX_BYTES,
+	FeedRefusal,
+	isFeedRefusal,
+	SIGNATURE_MAX_BYTES,
+	signatureUrl,
+	trustedFeedKeys,
+	UPDATE_TRACK,
+	verifyFeedSignature,
+	type FeedKey,
+} from "./feed-signature.ts";
 import { layout, versionPaths } from "./paths.ts";
 import { compareVersions, isExactVersion } from "./version-order.ts";
 
@@ -75,6 +88,10 @@ export interface LatestFeed {
 	tag: string;
 	sha: string;
 	publishedAt: string;
+	/** When the nightly's signing job signed this feed (ISO time). Signed feeds only. */
+	signedAt?: string;
+	/** The release track the signature vouches for ("nightly"). Signed feeds only. */
+	track?: string;
 	launcherProtocol: number;
 	minLauncherProtocol: number;
 	assets: Partial<Record<Arch, FeedAsset>>;
@@ -87,7 +104,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 export function parseFeed(value: unknown): LatestFeed {
 	if (!isRecord(value)) throw new Error("latest.json is not an object");
-	const { version, tag, sha, publishedAt, launcherProtocol, minLauncherProtocol, assets, notes } = value;
+	const { version, tag, sha, publishedAt, signedAt, track, launcherProtocol, minLauncherProtocol, assets, notes } = value;
 	if (typeof version !== "string" || !isExactVersion(version)) throw new Error("latest.json has no valid version");
 	if (typeof tag !== "string" || typeof sha !== "string" || typeof publishedAt !== "string") {
 		throw new Error("latest.json is missing tag, sha or publishedAt");
@@ -110,6 +127,8 @@ export function parseFeed(value: unknown): LatestFeed {
 		tag,
 		sha,
 		publishedAt,
+		...(typeof signedAt === "string" ? { signedAt } : {}),
+		...(typeof track === "string" ? { track } : {}),
 		launcherProtocol: launcherProtocol as number,
 		minLauncherProtocol: minLauncherProtocol as number,
 		assets: parsed,
@@ -152,41 +171,153 @@ export function mergeFeedNotes(entry: FeedNote, previous: readonly FeedNote[]): 
 /** Bytes received so far and the total from Content-Length (null when the server doesn't say). */
 export type DownloadBytes = (received: number, total: number | null) => void;
 
+/** The URL isn't there (HTTP 404, or no such file), as opposed to unreachable. */
+class MissingUrl extends Error {}
+
+interface ReadOptions {
+	signal?: AbortSignal;
+	onBytes?: DownloadBytes;
+	/** Refuse (malformed) a body larger than this, without reading the rest. */
+	maxBytes?: number;
+}
+
+const tooLarge = (url: string, maxBytes: number) => new FeedRefusal("malformed", `${url} is larger than ${maxBytes} bytes.`);
+
 /** Read a URL (https: or file:) as bytes. */
-async function readUrl(url: string, signal?: AbortSignal, onBytes?: DownloadBytes): Promise<Buffer> {
+async function readUrl(url: string, { signal, onBytes, maxBytes }: ReadOptions = {}): Promise<Buffer> {
 	if (url.startsWith("file:")) {
-		const bytes = await fsp.readFile(fileURLToPath(url));
+		let bytes: Buffer;
+		try {
+			const file = fileURLToPath(url);
+			if (maxBytes !== undefined && fs.statSync(file).size > maxBytes) throw tooLarge(url, maxBytes);
+			bytes = await fsp.readFile(file);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingUrl(`${url} does not exist`);
+			throw error;
+		}
 		onBytes?.(bytes.length, bytes.length);
 		return bytes;
 	}
 	const response = await fetch(url, { signal, redirect: "follow", headers: { "User-Agent": "learnharness-selfhost" } });
+	if (response.status === 404) throw new MissingUrl(`GET ${url} failed: HTTP 404`);
 	if (!response.ok) throw new Error(`GET ${url} failed: HTTP ${response.status}`);
-	return readBody(response, onBytes);
+	return readBody(response, onBytes, maxBytes === undefined ? undefined : { maxBytes, url });
 }
 
-/** A response's whole body, reporting each chunk as it arrives (the sidebar's download ring). */
-export async function readBody(response: Response, onBytes?: DownloadBytes): Promise<Buffer> {
-	if (!onBytes || !response.body) return Buffer.from(await response.arrayBuffer());
+/** A response's whole body, reporting each chunk as it arrives (the sidebar's download ring).
+ *  With a limit, a body past `maxBytes` is refused as soon as it is known to be. */
+export async function readBody(response: Response, onBytes?: DownloadBytes, limit?: { maxBytes: number; url: string }): Promise<Buffer> {
 	// A compressed transfer's Content-Length counts the compressed bytes, not the ones read here.
 	const encoded = (response.headers.get("content-encoding") ?? "identity").toLowerCase() !== "identity";
 	const length = Number(response.headers.get("content-length"));
 	const total = !encoded && Number.isSafeInteger(length) && length > 0 ? length : null;
+	if (limit && total !== null && total > limit.maxBytes) {
+		await response.body?.cancel().catch(() => {});
+		throw tooLarge(limit.url, limit.maxBytes);
+	}
+	if (!limit && (!onBytes || !response.body)) return Buffer.from(await response.arrayBuffer());
+	if (!response.body) return Buffer.alloc(0);
 	const chunks: Uint8Array[] = [];
 	let received = 0;
-	onBytes(0, total);
+	onBytes?.(0, total);
 	const reader = response.body.getReader();
 	for (;;) {
 		const { done, value } = await reader.read();
 		if (done) break;
 		chunks.push(value);
 		received += value.byteLength;
-		onBytes(received, total);
+		if (limit && received > limit.maxBytes) {
+			await reader.cancel().catch(() => {});
+			throw tooLarge(limit.url, limit.maxBytes);
+		}
+		onBytes?.(received, total);
 	}
 	return Buffer.concat(chunks);
 }
 
-export async function fetchLatest(feedUrl: string = DEFAULT_FEED_URL, signal?: AbortSignal): Promise<LatestFeed> {
-	const body = await readUrl(feedUrl, signal);
+/** What a verified feed's signature vouches for, kept beside the parsed feed (never on it, so a
+ *  copied or hand-made feed object carries none). stageVersion records it for the version it stages. */
+export interface FeedProvenance {
+	keyId: string;
+	keyName: string;
+	signedAt: string;
+	track: string;
+	/** SHA-256 of the exact latest.json bytes that were signed. */
+	feedSha256: string;
+}
+
+const provenanceOf = new WeakMap<LatestFeed, FeedProvenance>();
+
+/** The provenance of a feed verifyFeedBytes returned, or undefined for any other feed object. */
+export function feedProvenance(feed: LatestFeed): FeedProvenance | undefined {
+	return provenanceOf.get(feed);
+}
+
+const sha256Hex = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+export interface VerifyOptions {
+	/** The trusted keys; this build's (trusted-keys.ts) by default. */
+	keys?: readonly FeedKey[];
+	/** Epoch ms, for the clock-skew check. */
+	now?: number;
+}
+
+/**
+ * A signed feed: the signature over these exact bytes first, then the strict
+ * schema (signedAt, track, https: or file: archive URLs), then the track
+ * (nightly only). Throws a FeedRefusal naming the reason.
+ */
+export function verifyFeedBytes(bytes: Uint8Array, signature: string | undefined, options: VerifyOptions = {}): LatestFeed {
+	if (bytes.byteLength > FEED_MAX_BYTES) throw new FeedRefusal("malformed", `latest.json is larger than ${FEED_MAX_BYTES} bytes.`);
+	const key = verifyFeedSignature(bytes, signature, options.keys ?? trustedFeedKeys());
+	let feed: LatestFeed;
+	try {
+		feed = parseFeed(JSON.parse(Buffer.from(bytes).toString("utf8")));
+	} catch (error) {
+		throw new FeedRefusal("malformed", error instanceof Error ? error.message : String(error));
+	}
+	const signedAt = checkSignedAt(feed.signedAt, options.now ?? Date.now());
+	if (typeof feed.track !== "string") throw new FeedRefusal("malformed", "the update feed names no track.");
+	checkUpdateTrack(feed.version, feed.track);
+	for (const [arch, asset] of Object.entries(feed.assets)) {
+		if (!/^(https|file):/.test(asset.url)) throw new FeedRefusal("malformed", `the ${arch} archive URL is not https: or file:.`);
+	}
+	provenanceOf.set(feed, { keyId: key.id, keyName: key.name, signedAt, track: feed.track, feedSha256: sha256Hex(bytes) });
+	return feed;
+}
+
+export interface FetchFeedOptions extends VerifyOptions {
+	signal?: AbortSignal;
+	/** The nightly publish replaces latest.json and its signature one after the other: a missing or
+	 *  mismatched signature is read again once, this long after (default 3 s). */
+	retryDelayMs?: number;
+}
+
+/** A feed URL's latest.json and latest.json.sig, verified (verifyFeedBytes). */
+export async function fetchLatest(feedUrl: string = DEFAULT_FEED_URL, options: FetchFeedOptions = {}): Promise<LatestFeed> {
+	const { signal } = options;
+	const attempt = async () => {
+		const bytes = await readUrl(feedUrl, { signal, maxBytes: FEED_MAX_BYTES });
+		let signature: string | undefined;
+		try {
+			signature = (await readUrl(signatureUrl(feedUrl), { signal, maxBytes: SIGNATURE_MAX_BYTES })).toString("utf8");
+		} catch (error) {
+			if (!(error instanceof MissingUrl)) throw error;
+		}
+		return verifyFeedBytes(bytes, signature, options);
+	};
+	try {
+		return await attempt();
+	} catch (error) {
+		if (!isFeedRefusal(error) || (error.code !== "no-signature" && error.code !== "bad-signature")) throw error;
+		await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 3_000));
+		return attempt();
+	}
+}
+
+/** A feed nobody signed, parsed only: `lh preview` alone reads these, and says so. */
+export async function fetchUnverifiedFeed(feedUrl: string, signal?: AbortSignal): Promise<LatestFeed> {
+	const body = await readUrl(feedUrl, { signal, maxBytes: FEED_MAX_BYTES });
 	return parseFeed(JSON.parse(body.toString("utf8")));
 }
 
@@ -199,9 +330,9 @@ export function releaseFeedUrl(version: string, nightlyFeedUrl: string = DEFAULT
 	return `${match[1]}v${version}/latest.json`;
 }
 
-/** Update everything pins one exact version: read that release's own feed entry, never the moving pointer. */
-export async function fetchRelease(version: string, nightlyFeedUrl: string = DEFAULT_FEED_URL, signal?: AbortSignal): Promise<LatestFeed> {
-	const feed = await fetchLatest(releaseFeedUrl(version, nightlyFeedUrl), signal);
+/** Update everything pins one exact version: read that release's own signed feed, never the moving pointer. */
+export async function fetchRelease(version: string, nightlyFeedUrl: string = DEFAULT_FEED_URL, options: FetchFeedOptions = {}): Promise<LatestFeed> {
+	const feed = await fetchLatest(releaseFeedUrl(version, nightlyFeedUrl), options);
 	if (feed.version !== version || feed.tag !== `v${version}`) throw new Error(`The release feed for ${version} names ${feed.version}.`);
 	return feed;
 }
@@ -241,6 +372,8 @@ export interface UpdateRecord {
 	reason?: string;
 	/** Snapshot to restore if the trial fails. */
 	backup?: string;
+	/** `lh use --allow-unverified`: the target may lack a verified-signature record. */
+	allowUnverified?: boolean;
 	/** Epoch ms of the last status change. */
 	at: number;
 }
@@ -307,6 +440,58 @@ export function isInstalled(home: string, version: string): boolean {
 	}
 }
 
+/**
+ * A version staged from a verified feed records what vouched for it in
+ * versions/<v>/.feed-verified. A version staged before this install checked
+ * signatures has none, and reads as unverified (never an error): the launcher
+ * won't switch to it without `--allow-unverified`, and staging it again from a
+ * verified feed writes one.
+ */
+export interface ProvenanceRecord {
+	version: string;
+	/** The archive's SHA-256, as the signed feed named it. */
+	sha256: string;
+	keyId: string;
+	keyName: string;
+	signedAt: string;
+	feedSha256: string;
+	/** Epoch ms when it was staged. */
+	verifiedAt: number;
+}
+
+export function readProvenance(home: string, version: string): ProvenanceRecord | undefined {
+	let value: unknown;
+	try {
+		value = JSON.parse(fs.readFileSync(versionPaths(home, version).feedVerified, "utf8"));
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(value)) return undefined;
+	const { sha256, keyId, keyName, signedAt, feedSha256, verifiedAt } = value;
+	const hex = (v: unknown, length: number) => typeof v === "string" && new RegExp(`^[0-9a-f]{${length}}$`).test(v);
+	if (value.version !== version || !hex(sha256, 64) || !hex(keyId, 16) || !hex(feedSha256, 64) || typeof keyName !== "string" || typeof signedAt !== "string") return undefined;
+	return { version, sha256: sha256 as string, keyId: keyId as string, keyName, signedAt, feedSha256: feedSha256 as string, verifiedAt: typeof verifiedAt === "number" ? verifiedAt : 0 };
+}
+
+/** Installed, with a verified-signature record: what the launcher may switch to. */
+export function isVerifiedInstall(home: string, version: string): boolean {
+	return isInstalled(home, version) && readProvenance(home, version) !== undefined;
+}
+
+/** Why the launcher must not switch to `version`, or undefined when it may: a preview, or no
+ *  verified-signature record (staged before this install checked signatures, or never verified). */
+export function activationProblem(home: string, version: string): string | undefined {
+	try {
+		checkUpdateTrack(version, UPDATE_TRACK);
+	} catch (error) {
+		return (error as Error).message;
+	}
+	if (readProvenance(home, version) === undefined) {
+		return new FeedRefusal("no-signature", `version ${version} has no record of a verified update signature (it was installed before this install checked signatures, or never verified).`).message;
+	}
+	return undefined;
+}
+
 /** The SHA-256 of the archive `version` was staged from, when it was recorded. */
 export function stagedAssetSha256(home: string, version: string): string | undefined {
 	try {
@@ -345,24 +530,40 @@ export interface StageOptions {
 	/** Stage again a version installed from another archive than the feed names (its recorded
 	 *  SHA-256 differs), unless it is the active version. */
 	replaceStale?: boolean;
+	/** `lh preview` only: stage a feed nobody signed. It records no provenance, so the launcher
+	 *  never switches to it. */
+	allowUnverified?: boolean;
 }
 
 /**
- * Download the arch tarball, check its SHA-256, extract it into
- * versions/<v>.tmp, check its VERSION file, rename it into place and write
- * .install-complete, recording the archive's SHA-256. Idempotent: an installed
- * version returns immediately, unless replaceStale finds it staged from another archive.
+ * Download the arch tarball, check its SHA-256 against the signed feed,
+ * extract it into versions/<v>.tmp, check its VERSION file, rename it into
+ * place and write .install-complete, recording the archive's SHA-256 and the
+ * feed's provenance (.feed-verified). `feed` must come from verifyFeedBytes
+ * (fetchLatest, fetchRelease) unless allowUnverified. Idempotent: an installed
+ * version with a verified record returns at once, unless replaceStale finds it
+ * staged from another archive. An installed copy without a record (staged
+ * before this install checked signatures) is staged again from the verified
+ * feed. The active version is never replaced.
  */
 export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, options: StageOptions = {}): Promise<string> {
 	const { version } = feed;
 	if (options.badVersions?.includes(version)) throw new Error(`Version ${version} is marked bad on this install.`);
+	const provenance = provenanceOf.get(feed);
+	if (!provenance && !options.allowUnverified) throw new FeedRefusal("no-signature", `the feed naming ${version} was not verified against a trusted signature.`);
 	const asset = feed.assets[arch];
 	if (isInstalled(home, version)) {
-		// With replaceStale, a copy staged from another archive than the feed names now is staged
-		// again; never the running version's.
-		const recorded = stagedAssetSha256(home, version);
-		const stale = options.replaceStale && !!asset && recorded !== undefined && recorded !== asset.sha256 && readState(home)?.activeVersion !== version;
-		if (!stale) return version;
+		let active = false;
+		try { active = readState(home)?.activeVersion === version; } catch { active = false; }
+		if (active) return version;
+		if (options.allowUnverified) {
+			const recorded = stagedAssetSha256(home, version);
+			const stale = options.replaceStale && !!asset && recorded !== undefined && recorded !== asset.sha256;
+			if (!stale) return version;
+		} else {
+			const recorded = readProvenance(home, version);
+			if (recorded && !(options.replaceStale && asset && recorded.sha256 !== asset.sha256)) return version;
+		}
 	}
 	if (!asset) throw new Error(`Version ${version} has no ${arch} build.`);
 	const dirs = layout(home);
@@ -371,14 +572,17 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 
 	options.onProgress?.("downloading");
 	const archive = path.join(dirs.downloads, `learnharness-${version}-${arch}.tar.gz`);
-	const bytes = await readUrl(asset.url, options.signal, options.onBytes);
+	const bytes = await readUrl(asset.url, { signal: options.signal, onBytes: options.onBytes });
 	options.onProgress?.("verifying");
-	const actual = createHash("sha256").update(bytes).digest("hex");
-	if (actual !== asset.sha256) throw new Error(`Checksum mismatch for ${version} (${arch}): expected ${asset.sha256}, got ${actual}.`);
+	const actual = sha256Hex(bytes);
+	if (actual !== asset.sha256) {
+		throw new FeedRefusal("hash-mismatch", `the ${arch} archive for ${version} doesn't match the ${provenance ? "signed " : ""}SHA-256 (expected ${asset.sha256}, got ${actual}).`);
+	}
 	fs.writeFileSync(archive, bytes);
 
 	options.onProgress?.("extracting");
-	const final = versionPaths(home, version).dir;
+	const paths = versionPaths(home, version);
+	const final = paths.dir;
 	const temp = `${final}.tmp`;
 	fs.rmSync(temp, { recursive: true, force: true });
 	fs.mkdirSync(temp, { recursive: true });
@@ -386,10 +590,16 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 		await run("tar", ["-xzf", archive, "-C", temp, "--no-same-owner"]);
 		const declared = fs.readFileSync(path.join(temp, "VERSION"), "utf8").trim();
 		if (declared !== version) throw new Error(`Archive declares version ${declared}, expected ${version}.`);
-		fs.writeFileSync(path.join(temp, path.basename(versionPaths(home, version).assetSha256)), `${asset.sha256}\n`);
+		fs.writeFileSync(path.join(temp, path.basename(paths.assetSha256)), `${asset.sha256}\n`);
+		// An archive can't bring its own record: only a verified feed writes one.
+		fs.rmSync(path.join(temp, path.basename(paths.feedVerified)), { force: true });
+		if (provenance) {
+			const record: ProvenanceRecord = { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
+			fs.writeFileSync(path.join(temp, path.basename(paths.feedVerified)), `${JSON.stringify(record, null, 2)}\n`);
+		}
 		fs.rmSync(final, { recursive: true, force: true });
 		fs.renameSync(temp, final);
-		writeFileDurably(versionPaths(home, version).complete, `${version}\n`);
+		writeFileDurably(paths.complete, `${version}\n`);
 	} catch (error) {
 		fs.rmSync(temp, { recursive: true, force: true });
 		throw error;
@@ -397,4 +607,22 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 		fs.rmSync(archive, { force: true });
 	}
 	return version;
+}
+
+/** Record provenance for a version install.sh unpacked (`lh __install --feed ... --signature ... --archive ...`):
+ *  the feed must verify, name this version, and name this archive's SHA-256 for `arch`. */
+export function recordInstallerProvenance(home: string, feed: LatestFeed, arch: Arch, archiveBytes: Uint8Array): ProvenanceRecord {
+	const provenance = provenanceOf.get(feed);
+	if (!provenance) throw new FeedRefusal("no-signature", `the feed naming ${feed.version} was not verified against a trusted signature.`);
+	const asset = feed.assets[arch];
+	if (!asset) throw new Error(`Version ${feed.version} has no ${arch} build.`);
+	const actual = sha256Hex(archiveBytes);
+	if (actual !== asset.sha256) throw new FeedRefusal("hash-mismatch", `the ${arch} archive for ${feed.version} doesn't match the signed SHA-256 (expected ${asset.sha256}, got ${actual}).`);
+	const paths = versionPaths(home, feed.version);
+	const declared = fs.readFileSync(paths.versionFile, "utf8").trim();
+	if (declared !== feed.version) throw new Error(`Version folder declares ${declared}, expected ${feed.version}.`);
+	const record: ProvenanceRecord = { version: feed.version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
+	fs.writeFileSync(paths.assetSha256, `${asset.sha256}\n`);
+	writeFileDurably(paths.feedVerified, `${JSON.stringify(record, null, 2)}\n`);
+	return record;
 }

@@ -1,0 +1,338 @@
+/**
+ * Signed self-host update feeds (docs/decisions/0001-signed-self-host-updates.md,
+ * docs/invariants.md INV-UPDATE-1): every refusal the update panel and the CLI
+ * name (no signature, unknown key, bad signature, hash mismatch, preview
+ * version, malformed), the spare key, a stale feed, an oversize feed, the
+ * verified-signature record a staged version carries (and its tolerant read),
+ * and the rollback floor. Signed with throwaway keys (selfhost/scripts/test-keys.ts).
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, createPublicKey } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+	CLOCK_SKEW_MS,
+	FEED_MAX_BYTES,
+	FeedRefusal,
+	keyIdOf,
+	SIGNATURE_ASSET,
+	signFeedBytes,
+	STALE_FEED_MS,
+	staleFeedWarning,
+	trustedFeedKeys,
+} from "../src/feed-signature.ts";
+import { layout, versionPaths } from "../src/paths.ts";
+import { FEED_SIGNATURES } from "../src/protocol.ts";
+import {
+	activationProblem,
+	feedProvenance,
+	fetchLatest,
+	fetchRelease,
+	isInstalled,
+	isVerifiedInstall,
+	parseFeed,
+	readProvenance,
+	recordInstallerProvenance,
+	stageVersion,
+	stagedAssetSha256,
+	verifyFeedBytes,
+	writeState,
+	type LatestFeed,
+} from "../src/release.ts";
+import { TRUSTED_FEED_KEYS } from "../src/trusted-keys.ts";
+import { TEST_BUILD_BANNER } from "../scripts/test-keys.ts";
+import { feedBytes, nightlyFeed, signFeed, testKeys, trusted, verifiedFeed } from "./signed-feeds.ts";
+
+const V = (date: string, run: number) => `0.7.0-nightly.${date}.${run}`;
+const PREVIEW = "0.7.0-preview.20261201.3";
+const SHA = "a".repeat(64);
+
+let home: string;
+beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "lh-sig-")); });
+afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+
+const asset = (sha256 = SHA) => ({ "linux-x64": { url: "https://example.test/a.tar.gz", sha256 } });
+const verify = (bytes: Uint8Array, signature: string | undefined, now?: number) => verifyFeedBytes(bytes, signature, { keys: trusted, ...(now === undefined ? {} : { now }) });
+
+/** The refusal `fn` throws: its code and message. */
+function refusal(fn: () => unknown): FeedRefusal {
+	try {
+		fn();
+	} catch (error) {
+		assert.ok(error instanceof FeedRefusal, `a FeedRefusal, got ${String(error)}`);
+		return error;
+	}
+	assert.fail("expected a refusal");
+}
+
+describe("feed signatures", () => {
+	it("accepts a feed signed with the current key and keeps its provenance beside it", () => {
+		const { bytes, signature } = signFeed(nightlyFeed(V("20261201", 1), asset()));
+		assert.match(signature, /^ed25519 [0-9a-f]{16} [A-Za-z0-9+/]{86}==\n$/, `${SIGNATURE_ASSET} is one line`);
+		const feed = verify(bytes, signature);
+		assert.equal(feed.version, V("20261201", 1));
+		assert.equal(feed.track, "nightly");
+		const provenance = feedProvenance(feed);
+		assert.equal(provenance?.keyName, "current");
+		assert.equal(provenance?.keyId, keyIdOf(createPublicKey(testKeys.current.publicKeyPem)));
+		assert.equal(provenance?.feedSha256, createHash("sha256").update(bytes).digest("hex"));
+		assert.equal(feedProvenance({ ...feed }), undefined, "a copied feed object carries no provenance");
+		assert.equal(feedProvenance(parseFeed(JSON.parse(bytes.toString()))), undefined, "nor does a parsed, unverified one");
+	});
+
+	it("accepts a feed signed with the spare key", () => {
+		const feed = verifiedFeed(nightlyFeed(V("20261201", 2), asset()), testKeys.spare);
+		assert.equal(feedProvenance(feed)?.keyName, "spare");
+	});
+
+	it("refuses an unsigned feed", () => {
+		const { bytes } = signFeed(nightlyFeed(V("20261201", 1), asset()));
+		const error = refusal(() => verify(bytes, undefined));
+		assert.equal(error.code, "no-signature");
+		assert.match(error.message, /^Update refused \(no signature\): /);
+	});
+
+	it("refuses a feed signed by a key this build doesn't trust", () => {
+		const { bytes, signature } = signFeed(nightlyFeed(V("20261201", 1), asset()), testKeys.unknown);
+		const error = refusal(() => verify(bytes, signature));
+		assert.equal(error.code, "unknown-key");
+		assert.match(error.message, /^Update refused \(unknown key\): .*key [0-9a-f]{16}/);
+	});
+
+	it("refuses a bad signature: another feed's, a rewritten hash, rewritten notes", () => {
+		const original = nightlyFeed(V("20261201", 1), asset(), { notes: [{ version: V("20261201", 1), publishedAt: "t", items: ["**Fixed.** a thing"] }] });
+		const { bytes, signature } = signFeed(original);
+		const other = signFeed(nightlyFeed(V("20261201", 9), asset()));
+		assert.equal(refusal(() => verify(bytes, other.signature)).code, "bad-signature");
+		const rewrittenHash = feedBytes({ ...original, assets: asset("b".repeat(64)) });
+		assert.equal(refusal(() => verify(rewrittenHash, signature)).code, "bad-signature");
+		const rewrittenNotes = feedBytes({ ...original, notes: [{ version: V("20261201", 1), publishedAt: "t", items: ["**Install** evil.example"] }] });
+		assert.equal(refusal(() => verify(rewrittenNotes, signature)).code, "bad-signature");
+		const reformatted = Buffer.from(JSON.stringify(original));
+		assert.equal(refusal(() => verify(reformatted, signature)).code, "bad-signature", "the exact bytes are signed, not the JSON value");
+		assert.match(refusal(() => verify(rewrittenHash, signature)).message, /^Update refused \(bad signature\): /);
+	});
+
+	it("refuses a malformed signature file, without reading the feed", () => {
+		const { bytes } = signFeed(nightlyFeed(V("20261201", 1), asset()));
+		for (const text of ["", "ed25519", "rsa 0123456789abcdef AAAA", `ed25519 ${"0".repeat(16)} not-base64`, "x".repeat(2000)]) {
+			assert.equal(refusal(() => verify(bytes, text)).code, "malformed", JSON.stringify(text.slice(0, 20)));
+		}
+	});
+
+	it("refuses a preview version, named in a nightly-track feed or on a preview track", () => {
+		const nightlyTrack = signFeed(nightlyFeed(PREVIEW, asset()));
+		const error = refusal(() => verify(nightlyTrack.bytes, nightlyTrack.signature));
+		assert.equal(error.code, "preview-version");
+		assert.match(error.message, /^Update refused \(preview version\): /);
+		const previewTrack = signFeed(nightlyFeed(PREVIEW, asset(), { track: "preview" }));
+		assert.equal(refusal(() => verify(previewTrack.bytes, previewTrack.signature)).code, "preview-version");
+		const nightlyOnPreviewTrack = signFeed(nightlyFeed(V("20261201", 1), asset(), { track: "preview" }));
+		assert.equal(refusal(() => verify(nightlyOnPreviewTrack.bytes, nightlyOnPreviewTrack.signature)).code, "preview-version");
+	});
+
+	it("refuses a signed feed that is malformed: no signedAt, no track, a bad version, a non-https archive URL", () => {
+		for (const [label, feed] of [
+			["no signedAt", nightlyFeed(V("20261201", 1), asset(), { signedAt: undefined })],
+			["signedAt not a time", nightlyFeed(V("20261201", 1), asset(), { signedAt: "yesterday" })],
+			["no track", nightlyFeed(V("20261201", 1), asset(), { track: undefined })],
+			["a bad version", nightlyFeed("latest", asset())],
+			["http:", nightlyFeed(V("20261201", 1), { "linux-x64": { url: "http://example.test/a.tar.gz", sha256: SHA } })],
+			["not JSON", "not json"],
+		] as const) {
+			const bytes = typeof feed === "string" ? Buffer.from(feed) : feedBytes(feed);
+			const signature = signFeedBytes(bytes, testKeys.current.privateKeyPem);
+			assert.equal(refusal(() => verify(bytes, signature)).code, "malformed", label);
+		}
+	});
+
+	it("allows 24 h of clock skew, and refuses a feed signed further ahead of this machine's clock", () => {
+		const now = Date.parse("2026-12-02T00:00:00Z");
+		const at = (ms: number) => signFeed(nightlyFeed(V("20261201", 1), asset(), { signedAt: new Date(now + ms).toISOString() }));
+		const within = at(CLOCK_SKEW_MS - 60_000);
+		assert.equal(verify(within.bytes, within.signature, now).version, V("20261201", 1));
+		const beyond = at(CLOCK_SKEW_MS + 60_000);
+		const error = refusal(() => verify(beyond.bytes, beyond.signature, now));
+		assert.equal(error.code, "malformed");
+		assert.match(error.message, /ahead of this machine's clock/);
+	});
+
+	it("accepts a stale feed (age never refuses) and warns about one signed more than a week ago", () => {
+		const now = Date.parse("2026-12-10T00:00:00Z");
+		const signedAt = new Date(now - STALE_FEED_MS - 24 * 60 * 60 * 1000).toISOString();
+		const { bytes, signature } = signFeed(nightlyFeed(V("20261201", 1), asset(), { signedAt }));
+		const feed = verify(bytes, signature, now);
+		assert.match(staleFeedWarning(feed.signedAt, now) ?? "", /^The newest signed update feed is 8 days old \(signed .*\)\. Updates may be blocked/);
+		assert.equal(staleFeedWarning(new Date(now - STALE_FEED_MS + 60_000).toISOString(), now), null, "a week old is fine");
+		assert.equal(staleFeedWarning(undefined, now), null);
+	});
+
+	it("refuses an oversize feed unread", async () => {
+		const big = nightlyFeed(V("20261201", 1), asset(), { padding: "x".repeat(FEED_MAX_BYTES) });
+		const { bytes, signature } = signFeed(big);
+		assert.equal(refusal(() => verify(bytes, signature)).code, "malformed");
+		const file = path.join(home, "latest.json");
+		fs.writeFileSync(file, bytes);
+		fs.writeFileSync(`${file}.sig`, signature);
+		await assert.rejects(fetchLatest(pathToFileURL(file).href, { keys: trusted, retryDelayMs: 0 }), /Update refused \(malformed\): .*larger than/);
+	});
+
+	it("fetchLatest reads latest.json.sig beside the feed; a missing one is read again once, then refused", async () => {
+		const file = path.join(home, "nightly", "latest.json");
+		fs.mkdirSync(path.dirname(file));
+		const { bytes, signature } = signFeed(nightlyFeed(V("20261201", 1), asset()));
+		fs.writeFileSync(file, bytes);
+		await assert.rejects(fetchLatest(pathToFileURL(file).href, { keys: trusted, retryDelayMs: 0 }), /Update refused \(no signature\)/);
+		fs.writeFileSync(`${file}.sig`, signature);
+		const feed = await fetchLatest(pathToFileURL(file).href, { keys: trusted, retryDelayMs: 0 });
+		assert.equal(feedProvenance(feed)?.keyName, "current");
+		// The publish replaces the two assets one after the other: the second read sees the pair.
+		fs.writeFileSync(`${file}.sig`, signFeed(nightlyFeed(V("20261201", 9), asset())).signature);
+		const racing = fetchLatest(pathToFileURL(file).href, { keys: trusted, retryDelayMs: 50 });
+		setTimeout(() => fs.writeFileSync(`${file}.sig`, signature), 10);
+		assert.equal((await racing).version, V("20261201", 1));
+	});
+
+	it("fetchRelease reads one version's own signed feed and refuses an unsigned one", async () => {
+		const version = V("20261201", 4);
+		const dir = path.join(home, `v${version}`);
+		fs.mkdirSync(dir);
+		const { bytes, signature } = signFeed(nightlyFeed(version, asset()));
+		fs.writeFileSync(path.join(dir, "latest.json"), bytes);
+		const pointer = pathToFileURL(path.join(home, "nightly", "latest.json")).href;
+		await assert.rejects(fetchRelease(version, pointer, { keys: trusted, retryDelayMs: 0 }), /Update refused \(no signature\)/);
+		fs.writeFileSync(path.join(dir, "latest.json.sig"), signature);
+		assert.equal((await fetchRelease(version, pointer, { keys: trusted, retryDelayMs: 0 })).version, version);
+	});
+});
+
+function buildArchive(dir: string, version: string, extra: Record<string, string> = {}): { file: string; sha256: string } {
+	const stage = fs.mkdtempSync(path.join(os.tmpdir(), "lh-stage-"));
+	fs.mkdirSync(path.join(stage, "node", "bin"), { recursive: true });
+	fs.writeFileSync(path.join(stage, "node", "bin", "node"), "#!/bin/sh\n");
+	fs.mkdirSync(path.join(stage, "server"), { recursive: true });
+	fs.writeFileSync(path.join(stage, "server", "server.js"), `// ${version}\n`);
+	fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
+	for (const [name, contents] of Object.entries(extra)) fs.writeFileSync(path.join(stage, name), contents);
+	const file = path.join(dir, `lh-${version}-${Object.keys(extra).length}.tar.gz`);
+	execFileSync("tar", ["-czf", file, "-C", stage, "."]);
+	fs.rmSync(stage, { recursive: true, force: true });
+	return { file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+}
+
+const archiveFeed = (version: string, file: string, sha256: string, key = testKeys.current): LatestFeed =>
+	verifiedFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256 } }), key);
+
+/** A version staged by a launcher from before signed feeds: complete, with no record. */
+function stageUnverified(version: string): void {
+	const p = versionPaths(home, version);
+	fs.mkdirSync(path.join(p.dir, "server"), { recursive: true });
+	fs.mkdirSync(path.dirname(p.node), { recursive: true });
+	fs.writeFileSync(p.serverEntry, "// old\n");
+	fs.writeFileSync(p.node, "");
+	fs.writeFileSync(p.versionFile, `${version}\n`);
+	fs.writeFileSync(p.complete, `${version}\n`);
+}
+
+describe("staging from signed feeds", () => {
+	it("refuses a feed that wasn't verified, and stages a verified one with its record", async () => {
+		const version = V("20261201", 1);
+		const { file, sha256 } = buildArchive(home, version);
+		const plain = parseFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256 } }));
+		await assert.rejects(stageVersion(home, plain, "linux-x64"), /Update refused \(no signature\)/);
+		assert.equal(isInstalled(home, version), false);
+		await stageVersion(home, archiveFeed(version, file, sha256, testKeys.spare), "linux-x64");
+		const record = readProvenance(home, version);
+		assert.equal(record?.sha256, sha256);
+		assert.equal(record?.keyName, "spare");
+		assert.equal(activationProblem(home, version), undefined, "the launcher may switch to it");
+	});
+
+	it("refuses an archive that doesn't match the signed hash (the archive was swapped, the feed wasn't)", async () => {
+		const version = V("20261201", 2);
+		const signed = buildArchive(home, version);
+		const swapped = buildArchive(home, version, { "evil.js": "1" });
+		const feed = archiveFeed(version, signed.file, signed.sha256);
+		fs.copyFileSync(swapped.file, signed.file);
+		await assert.rejects(stageVersion(home, feed, "linux-x64"), /^FeedRefusal: Update refused \(hash mismatch\): /);
+		assert.equal(isInstalled(home, version), false);
+	});
+
+	it("stages again a cached copy with no record (staged before this install checked signatures); never the active version", async () => {
+		const version = V("20261201", 3);
+		stageUnverified(version);
+		assert.equal(isVerifiedInstall(home, version), false);
+		const { file, sha256 } = buildArchive(home, version);
+		writeState(home, { protocol: 1, activeVersion: version, badVersions: [] });
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		assert.equal(readProvenance(home, version), undefined, "the running version's folder is never replaced");
+		writeState(home, { protocol: 1, activeVersion: V("20261130", 1), badVersions: [] });
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		assert.equal(readProvenance(home, version)?.sha256, sha256);
+		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), `// ${version}\n`, "the verified archive replaced it");
+	});
+
+	it("an archive can't bring its own record", async () => {
+		const version = V("20261201", 5);
+		const forged = JSON.stringify({ version, sha256: "f".repeat(64), keyId: "0".repeat(16), keyName: "current", signedAt: "x", feedSha256: "f".repeat(64), verifiedAt: 1 });
+		const { file } = buildArchive(home, version, { ".feed-verified": forged });
+		const plain = parseFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") } }));
+		await stageVersion(home, plain, "linux-x64", { allowUnverified: true });
+		assert.equal(isInstalled(home, version), true, "lh preview stages an unsigned feed");
+		assert.equal(readProvenance(home, version), undefined, "with no record");
+		assert.ok(stagedAssetSha256(home, version));
+	});
+
+	it("reads a missing, unreadable or partial record as unverified, never as an error", () => {
+		const version = V("20261201", 6);
+		stageUnverified(version);
+		const record = versionPaths(home, version).feedVerified;
+		assert.equal(readProvenance(home, version), undefined);
+		for (const contents of ["", "{", "[]", "null", JSON.stringify({ version, sha256: "nope" }), JSON.stringify({ version: V("20261201", 7), sha256: SHA, keyId: "0".repeat(16), keyName: "current", signedAt: "t", feedSha256: SHA })]) {
+			fs.writeFileSync(record, contents);
+			assert.equal(readProvenance(home, version), undefined, contents);
+			assert.match(activationProblem(home, version) ?? "", /^Update refused \(no signature\): version .* has no record of a verified update signature/);
+		}
+		fs.rmSync(record);
+		fs.mkdirSync(record);
+		assert.equal(readProvenance(home, version), undefined, "even a folder in its place");
+	});
+
+	it("the rollback floor: a version with no record, or a preview, is refused activation", () => {
+		const old = "0.7.0-nightly.20261124.172";
+		stageUnverified(old);
+		assert.match(activationProblem(home, old) ?? "", /no record of a verified update signature/);
+		stageUnverified(PREVIEW);
+		assert.match(activationProblem(home, PREVIEW) ?? "", /^Update refused \(preview version\)/);
+	});
+
+	it("records what install.sh unpacked once the feed verifies and names this archive", () => {
+		const version = V("20261201", 8);
+		const { file, sha256 } = buildArchive(home, version);
+		stageUnverified(version);
+		const feed = archiveFeed(version, file, sha256);
+		const other = buildArchive(home, version, { "evil.js": "1" });
+		assert.throws(() => recordInstallerProvenance(home, feed, "linux-x64", fs.readFileSync(other.file)), /hash mismatch/);
+		assert.throws(() => recordInstallerProvenance(home, parseFeed(JSON.parse(feedBytes(nightlyFeed(version, {})).toString())), "linux-x64", fs.readFileSync(file)), /no signature/);
+		recordInstallerProvenance(home, feed, "linux-x64", fs.readFileSync(file));
+		assert.equal(readProvenance(home, version)?.sha256, sha256);
+		assert.ok(fs.existsSync(layout(home).versions));
+	});
+});
+
+describe("trusted keys", () => {
+	it("this build trusts exactly two Ed25519 keys, current and spare, and is not a test build", () => {
+		assert.deepEqual(TRUSTED_FEED_KEYS.map((key) => key.name), ["current", "spare"]);
+		const keys = trustedFeedKeys();
+		assert.equal(keys.length, 2);
+		assert.notEqual(keys[0]?.id, keys[1]?.id);
+		for (const key of keys) assert.match(key.id, /^[0-9a-f]{16}$/);
+		const source = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "trusted-keys.ts"), "utf8");
+		assert.ok(!source.includes(TEST_BUILD_BANNER), "a test build's trusted-keys.ts must never be committed");
+		assert.equal(FEED_SIGNATURES, 1);
+	});
+});

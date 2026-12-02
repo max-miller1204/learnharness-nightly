@@ -18,7 +18,8 @@ import { lockIsHeld, tryAcquireLock } from "../src/locks.ts";
 import { boundLog } from "../src/logs.ts";
 import { layout, versionPaths } from "../src/paths.ts";
 import { ENV, parseChildMessage, parseParentMessage } from "../src/protocol.ts";
-import { compareVersions, currentArch, FEED_NOTES_KEEP, installedVersions, isInstalled, mergeFeedNotes, parseFeed, readState, stagedAssetSha256, stageVersion, writeState, type LatestFeed } from "../src/release.ts";
+import { compareVersions, currentArch, FEED_NOTES_KEEP, installedVersions, isInstalled, isVerifiedInstall, mergeFeedNotes, parseFeed, readProvenance, readState, stagedAssetSha256, stageVersion, writeState, type LatestFeed } from "../src/release.ts";
+import { nightlyFeed, verifiedFeed } from "./signed-feeds.ts";
 import { launchdLabel, launchdPath, parseLaunchdState, renderPlist, renderUnit, repointService, repointUnitText, serviceManager, shimPath, unitVersion } from "../src/service.ts";
 import { MAC_APP_CLI, tailscaleBin } from "../src/tailscale.ts";
 import { pruneVersions } from "../src/versions.ts";
@@ -115,10 +116,9 @@ function buildArchive(dir: string, version: string, declared = version, server =
 	return { file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
 }
 
-const feedFor = (version: string, file: string, sha256: string): LatestFeed => ({
-	version, tag: `v${version}`, sha: "c0ffee", publishedAt: "2026-11-16T00:00:00Z", launcherProtocol: 1, minLauncherProtocol: 1,
-	assets: { "linux-x64": { url: pathToFileURL(file).href, sha256 } },
-});
+/** A verified feed for one linux-x64 archive (signed with the test keys). */
+const feedFor = (version: string, file: string, sha256: string): LatestFeed =>
+	verifiedFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256 } }));
 
 describe("staging", () => {
 	it("downloads, verifies, extracts and marks a version complete (idempotent)", async () => {
@@ -126,6 +126,8 @@ describe("staging", () => {
 		const { file, sha256 } = buildArchive(home, version);
 		await stageVersion(home, feedFor(version, file, sha256), "linux-x64");
 		assert.ok(isInstalled(home, version));
+		assert.ok(isVerifiedInstall(home, version), "a verified-signature record");
+		assert.equal(readProvenance(home, version)?.sha256, sha256);
 		assert.deepEqual(installedVersions(home), [version]);
 		await stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64");
 	});
@@ -157,7 +159,7 @@ describe("staging", () => {
 	it("refuses a checksum mismatch, a wrong VERSION file and a bad version", async () => {
 		const version = V("20261116", 2);
 		const { file, sha256 } = buildArchive(home, version);
-		await assert.rejects(stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64"), /Checksum mismatch/);
+		await assert.rejects(stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64"), /Update refused \(hash mismatch\)/);
 		const wrong = buildArchive(home, V("20261116", 3), "0.0.1");
 		await assert.rejects(stageVersion(home, feedFor(V("20261116", 3), wrong.file, wrong.sha256), "linux-x64"), /declares version/);
 		await assert.rejects(stageVersion(home, feedFor(version, file, sha256), "linux-x64", { badVersions: [version] }), /marked bad/);

@@ -16,6 +16,9 @@
 export const LAUNCHER_PROTOCOL = 1;
 /** The oldest launcher protocol this version's server works with. */
 export const MIN_LAUNCHER_PROTOCOL = 1;
+/** PROTOCOL.json's feedSignatures: this build's launcher and server refuse updates whose feed lacks a
+ *  trusted signature (docs/decisions/0001-signed-self-host-updates.md). Builds without it check none. */
+export const FEED_SIGNATURES = 1;
 
 /** Exit code a server uses when another server already holds its data folder (T3 uses 78 too). */
 export const EXIT_DATA_DIR_IN_USE = 78;

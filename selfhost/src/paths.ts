@@ -60,6 +60,9 @@ export function versionPaths(home: string, version: string) {
 		complete: path.join(dir, ".install-complete"),
 		/** The SHA-256 of the archive this version was staged from (versions staged before it was recorded have none). */
 		assetSha256: path.join(dir, ".asset-sha256"),
+		/** What vouched for this version: the signed feed it was staged from (release.ts readProvenance).
+		 *  Versions staged before this install checked signatures have none. */
+		feedVerified: path.join(dir, ".feed-verified"),
 		node: path.join(dir, "node", "bin", "node"),
 		serverDir: path.join(dir, "server"),
 		serverEntry: path.join(dir, "server", "server.js"),

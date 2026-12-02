@@ -22,6 +22,12 @@
  * nightly replaces it; install() re-checks first, downloading a newer offer
  * itself. Applying = asking the launcher over IPC ("request-update"). The
  * launcher owns runtime/service-state.json; this module only reads it.
+ *
+ * Every feed it reads is signed (docs/decisions/0001-signed-self-host-updates.md):
+ * fetchLatest and fetchRelease refuse one without a trusted signature, with the
+ * reason as the state's message, and a version counts as on disk only with a
+ * verified-signature record. A feed signed more than a week ago sets
+ * feedWarning.
  */
 import { emit } from "../core/events.ts";
 import { shouldReportDownloadProgress as sharedShouldReportDownloadProgress } from "../../electron/update-machine.cjs";
@@ -32,6 +38,7 @@ import { compactionInFlight } from "./compaction.ts";
 import { activityFeed } from "./observability.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { ENV, parseParentMessage, type ChildMessage } from "../../selfhost/src/protocol.ts";
+import { staleFeedWarning } from "../../selfhost/src/feed-signature.ts";
 import {
 	compareVersions,
 	currentArch,
@@ -39,10 +46,10 @@ import {
 	fetchLatest,
 	fetchRelease,
 	isExactVersion,
-	isInstalled,
+	isVerifiedInstall,
+	readProvenance,
 	readState,
 	stageVersion,
-	stagedAssetSha256,
 	type DownloadBytes,
 	type LatestFeed,
 	type ServiceState,
@@ -93,6 +100,8 @@ export interface SelfUpdateState {
 	/** Versions newer than the running one up to the offered one, newest first, at most 6. */
 	releaseNotes: ReleaseNoteGroup[];
 	omittedReleaseCount: number;
+	/** The newest signed feed is more than a week old: updates may be blocked (never a refusal). Null otherwise. */
+	feedWarning: string | null;
 }
 
 export const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -117,6 +126,8 @@ export interface SelfUpdaterDeps {
 	/** One exact version's own feed entry (selfhost/src/release.ts fetchRelease). */
 	fetchRelease(version: string, feedUrl: string): Promise<LatestFeed>;
 	stage(feed: LatestFeed, badVersions: readonly string[], onBytes?: DownloadBytes, onPhase?: StageOptions["onProgress"]): Promise<void>;
+	/** On disk with a verified-signature record (release.ts isVerifiedInstall): a copy staged
+	 *  before this install checked signatures doesn't count, and is staged again. */
 	isInstalled(version: string): boolean;
 	/** True when `version` is on disk from another archive than the one `feed` names (a
 	 *  republished build): that copy is stale, and staging replaces it. */
@@ -136,7 +147,7 @@ export interface SelfUpdaterDeps {
 
 export function createSelfUpdater(deps: SelfUpdaterDeps) {
 	let state: SelfUpdateState = {
-		status: deps.enabled ? "idle" : "disabled", version: null, revision: 0, instance: globalThis.crypto.randomUUID(), runningVersion: deps.currentVersion, committed: !deps.trialUpdateId, pinned: null, downloadPercent: null, preparing: false, message: null, availableVersion: null, errorContext: null, notice: null, releaseNotes: [], omittedReleaseCount: 0,
+		status: deps.enabled ? "idle" : "disabled", version: null, revision: 0, instance: globalThis.crypto.randomUUID(), runningVersion: deps.currentVersion, committed: !deps.trialUpdateId, pinned: null, downloadPercent: null, preparing: false, message: null, availableVersion: null, errorContext: null, notice: null, releaseNotes: [], omittedReleaseCount: 0, feedWarning: null,
 	};
 	let checkTimer: unknown;
 	let firstCheckTimer: unknown;
@@ -211,6 +222,8 @@ export function createSelfUpdater(deps: SelfUpdaterDeps) {
 			const feed = await deps.fetchLatest(deps.feedUrl);
 			if (requested) return;
 			lastReadRun = run;
+			const feedWarning = staleFeedWarning(feed.signedAt, deps.now());
+			if (feedWarning !== state.feedWarning) set({ feedWarning });
 			// A staged version the feed went below is withdrawn: never a fallback again, unless the
 			// feed names it again.
 			for (const [version, entry] of staged) {
@@ -557,11 +570,11 @@ export function selfUpdater(): SelfUpdater {
 			// The server stages only what it offers, so an installed copy here is a stale one to replace.
 			await stageVersion(home, feed, arch, { badVersions, onBytes, onProgress: onPhase, replaceStale: true });
 		},
-		isInstalled: (version) => isInstalled(home, version),
+		isInstalled: (version) => isVerifiedInstall(home, version),
 		isStale: (feed) => {
 			const asset = arch ? feed.assets[arch] : undefined;
-			const recorded = stagedAssetSha256(home, feed.version);
-			return !!asset && recorded !== undefined && recorded !== asset.sha256 && isInstalled(home, feed.version);
+			const recorded = readProvenance(home, feed.version)?.sha256;
+			return !!asset && recorded !== undefined && recorded !== asset.sha256 && isVerifiedInstall(home, feed.version);
 		},
 		readState: () => {
 			try { return readState(home); } catch { return undefined; }

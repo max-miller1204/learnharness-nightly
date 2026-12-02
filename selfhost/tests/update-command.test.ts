@@ -2,7 +2,10 @@
  * `lh update` against a running server (docs/specs/t3-style-updates.md,
  * revision PR 5): without `--now` it only checks, and says how to download
  * an offered version; `--now` installs. A stand-in server answers health and
- * the update routes and records what was asked.
+ * the update routes and records what was asked. With the server down, the
+ * launcher reads the feed itself: a test build of it (trusting throwaway keys,
+ * selfhost/scripts/test-keys.ts) refuses an unsigned feed and warns about a
+ * stale one.
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -11,13 +14,17 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { writeConfig } from "../src/config.ts";
 import { layout } from "../src/paths.ts";
 import { writeState } from "../src/release.ts";
+import { trustedTestKeys, writeTestLauncher } from "../scripts/test-keys.ts";
+import { nightlyFeed, signFeed, testKeys } from "./signed-feeds.ts";
 
-const LH = path.resolve(import.meta.dirname, "../lh.ts");
+const build = fs.mkdtempSync(path.join(os.tmpdir(), "lh-test-build-"));
+const LH = writeTestLauncher(build, trustedTestKeys(testKeys));
+after(() => fs.rmSync(build, { recursive: true, force: true }));
 const NEXT = "0.6.1-nightly.20261121.2";
 
 let home: string;
@@ -29,6 +36,13 @@ let routeStatus = 200;
 let healthy = true;
 /** A refusal's body, as JSON text. */
 let refusal = JSON.stringify({ error: "Cross-site requests to LearnHarness are not allowed." });
+let feedFile: string;
+/** Write the feed the launcher reads: signed with the current test key unless `signature` is null. */
+const writeFeed = (feed: unknown, signature: string | null = signFeed(feed).signature) => {
+	fs.writeFileSync(feedFile, signFeed(feed).bytes);
+	fs.rmSync(`${feedFile}.sig`, { force: true });
+	if (signature !== null) fs.writeFileSync(`${feedFile}.sig`, signature);
+};
 
 beforeEach(async () => {
 	home = fs.mkdtempSync(path.join(os.tmpdir(), "lh-update-cmd-"));
@@ -48,9 +62,9 @@ beforeEach(async () => {
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	writeState(home, { protocol: 1, activeVersion: "0.6.1-nightly.20261120.1", badVersions: [] });
-	// A feed offering NEXT, with no build for any platform: staging it would fail.
-	const feedFile = path.join(home, "feed-latest.json");
-	fs.writeFileSync(feedFile, JSON.stringify({ version: NEXT, tag: `v${NEXT}`, sha: "x", publishedAt: "now", launcherProtocol: 1, minLauncherProtocol: 1, assets: {} }));
+	// A signed feed offering NEXT, with no build for any platform: staging it would fail.
+	feedFile = path.join(home, "latest.json");
+	writeFeed(nightlyFeed(NEXT, {}));
 	writeConfig(home, { port: (server.address() as AddressInfo).port, tailscale: { enabled: false, port: 8443 }, feedUrl: pathToFileURL(feedFile).href });
 });
 afterEach(async () => {
@@ -137,5 +151,29 @@ describe("lh update", () => {
 		const output = await lh("update", "--now");
 		assert.deepEqual(posts, ["POST /api/updates/install bearer"]);
 		assert.equal(output, `downloaded ${NEXT}: Restarting to install version ${NEXT}…\n`);
+	});
+
+	it("prints the server's stale-feed warning", async () => {
+		const warning = "The newest signed update feed is 9 days old (signed 2026-11-20T00:00:00Z). Updates may be blocked: no newer signed nightly has reached this install.";
+		answer = { status: "up-to-date", version: null, message: null, feedWarning: warning } as typeof answer;
+		assert.deepEqual((await lh("update")).trimEnd().split("\n"), ["up-to-date", `Warning: ${warning}`]);
+	});
+
+	it("with the server not answering, an unsigned feed is refused with its reason", async () => {
+		healthy = false;
+		writeFeed(nightlyFeed(NEXT, {}), null);
+		const result = await run("update");
+		assert.equal(result.code, 1);
+		assert.match(result.stderr, /^lh: Update refused \(no signature\): the update feed has no latest\.json\.sig\./);
+		writeFeed(nightlyFeed(NEXT, {}), signFeed(nightlyFeed(NEXT, {}), testKeys.unknown).signature);
+		assert.match((await run("update")).stderr, /Update refused \(unknown key\)/);
+	});
+
+	it("with the server not answering, a feed signed more than a week ago is still offered, with a warning", async () => {
+		healthy = false;
+		writeFeed(nightlyFeed(NEXT, {}, { signedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString() }));
+		const lines = (await lh("update")).trimEnd().split("\n");
+		assert.match(lines[1] ?? "", /^Warning: The newest signed update feed is 8 days old/);
+		assert.equal(lines[2], `available ${NEXT}`);
 	});
 });

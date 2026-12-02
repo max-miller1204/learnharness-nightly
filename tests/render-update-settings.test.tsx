@@ -306,6 +306,29 @@ describe("General update rows", () => {
 		assert.equal(q(sidebar, "update-pill")!.getAttribute("aria-label"), "Download failed for 0.3.8. Click to retry.", "the sidebar retries it too");
 	});
 
+	it("a self-hosted server's refused update and stale-feed warning show in the row", async () => {
+		const tick = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+		const refused = "Update refused (unknown key): the update feed is signed by key 0123456789abcdef, which this install doesn't trust.";
+		const warning = "The newest signed update feed is 9 days old (signed 2026-11-20T00:00:00Z). Updates may be blocked: no newer signed nightly has reached this install.";
+		globalThis.fetch = async () => Response.json(state({ status: "error", message: refused, feedWarning: warning, revision: 2 }));
+		const host = await mount(<UpdateSettings {...props} />);
+		await tick();
+		assert.equal(q(host, "update-problem")?.textContent, refused);
+		assert.equal(q(host, "update-feed-warning")?.textContent, warning);
+		await unmountAllRoots();
+		globalThis.fetch = async () => Response.json(state({ status: "available", version: "0.3.8", availableVersion: "0.3.8", errorContext: "download", message: "Update refused (hash mismatch): the linux-x64 archive for 0.3.8 doesn't match the signed SHA-256.", revision: 2 }));
+		const download = await mount(<UpdateSettings {...props} />);
+		await tick();
+		assert.match(q(download, "update-problem")?.textContent ?? "", /^Update refused \(hash mismatch\)/);
+		assert.equal(q(download, "update-feed-warning"), null);
+		await unmountAllRoots();
+		globalThis.fetch = async () => Response.json(state({ status: "up-to-date", revision: 2 }));
+		const quiet = await mount(<UpdateSettings {...props} />);
+		await tick();
+		assert.equal(q(quiet, "update-problem"), null);
+		assert.equal(q(quiet, "update-feed-warning"), null);
+	});
+
 	it("a state that offers something else closes the Install confirm for good, and the button works again", async () => {
 		const b = bridge(state({ status: "downloaded", version: "0.3.8", revision: 1 }));
 		const host = await mount(<UpdateSettings {...props} />);

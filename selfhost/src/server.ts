@@ -58,14 +58,16 @@ export async function fetchHealth(port: number, timeoutMs = 5_000, authorization
 }
 
 /** PROTOCOL.json, written into every archive at package time. */
-export function readVersionProtocol(home: string, version: string): { launcherProtocol: number; minLauncherProtocol: number } {
+export function readVersionProtocol(home: string, version: string): { launcherProtocol: number; minLauncherProtocol: number; feedSignatures: number } {
 	try {
 		const raw = JSON.parse(fs.readFileSync(path.join(versionPaths(home, version).dir, "PROTOCOL.json"), "utf8")) as Record<string, unknown>;
 		const launcherProtocol = Number.isInteger(raw.launcherProtocol) ? (raw.launcherProtocol as number) : 1;
 		const minLauncherProtocol = Number.isInteger(raw.minLauncherProtocol) ? (raw.minLauncherProtocol as number) : 1;
-		return { launcherProtocol, minLauncherProtocol };
+		// Builds from before signed feeds have no feedSignatures: they check none.
+		const feedSignatures = Number.isInteger(raw.feedSignatures) ? (raw.feedSignatures as number) : 0;
+		return { launcherProtocol, minLauncherProtocol, feedSignatures };
 	} catch {
-		return { launcherProtocol: 1, minLauncherProtocol: 1 };
+		return { launcherProtocol: 1, minLauncherProtocol: 1, feedSignatures: 0 };
 	}
 }
 
