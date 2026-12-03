@@ -62,15 +62,17 @@ jobs:
           declare -A dirs
           # Every published nightly the list returns, in any order: feed-check.ts
           # promotes the highest signed version among the feeds that verify, so
-          # when a release was published says nothing. nightly.yml keeps the newest 30;
-          # past 100 the rest are left out, with a warning.
+          # when a release was published says nothing. max_candidates stays well
+          # above what nightly.yml's prune step keeps; past it the rest are left
+          # out, with a warning.
+          max_candidates=100
           gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName \
             --jq '.[].tagName | select(test("^v.*-nightly\\."))' > "$work/tags"
-          if [ "$(wc -l < "$work/tags")" -gt 100 ]; then
-            echo "::warning::$(wc -l < "$work/tags") nightly releases; checking the first 100 the list returns."
+          if [ "$(wc -l < "$work/tags")" -gt "$max_candidates" ]; then
+            echo "::warning::$(wc -l < "$work/tags") nightly releases; checking the first $max_candidates the list returns."
           fi
           i=0
-          for tag in $(head -n 100 "$work/tags"); do
+          for tag in $(head -n "$max_candidates" "$work/tags"); do
             i=$((i + 1))
             fetch "$tag" "$work/candidate-$i"
             args+=(--candidate "$tag=$work/candidate-$i")

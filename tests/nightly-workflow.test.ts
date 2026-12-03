@@ -122,7 +122,10 @@ describe("the nightly's signing job", () => {
 	it("feed-check weighs every nightly the release list returns, not the few published last", () => {
 		const text = workflowText("feed-check.yml");
 		assert.match(text, /gh release list -R "\$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts/);
-		assert.match(text, /head -n 100 "\$work\/tags"/, "a bound well above the 30 nightlies kept");
+		const bound = Number(/^\s*max_candidates=(\d+)$/m.exec(text)?.[1]);
+		const kept = Number(/Prune beyond the newest (\d+) nightlies/.exec(workflowText("nightly.yml"))?.[1]);
+		assert.ok(kept > 0 && bound >= 3 * kept, `a bound (${bound}) well above the nightlies nightly.yml keeps (${kept})`);
+		assert.match(text, /head -n "\$max_candidates" "\$work\/tags"/);
 		assert.doesNotMatch(text, /publishedAt/, "when a release was published decides nothing: feed-check.ts orders by signed version");
 		assert.doesNotMatch(text, /\.\[:\d+\]/, "no cut to the newest few");
 	});
