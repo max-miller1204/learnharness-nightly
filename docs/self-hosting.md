@@ -160,7 +160,9 @@ This runs `tailscale serve --bg --https=8443 http://127.0.0.1:3774`. Open `https
   runtime/
     service-state.json        active / previous version, last update and its outcome
     versions/<version>/       one self-contained build each; the newest 3 are kept
-    feed-receipts/<version>.json  the signed feed each version was verified against (key, hashes, times)
+    feed-receipts/<version>.json  the signed feed each version was verified against (key, hashes, times),
+                              and the nonce its folder holds in .receipt-nonce
+    versions.lock             held while a version folder is replaced or a switch starts
   userdata/
     config.json               lh's settings: port, Tailscale, Chrome path
     data/                     your learning data (LH_DATA_DIR)

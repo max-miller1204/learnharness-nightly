@@ -400,6 +400,28 @@ describe("launcher supervisor", () => {
 		assert.equal(h.last().version, V2);
 	});
 
+	it("checks a switch's target and records it as pending under the versions lock, so no folder is replaced in between", async () => {
+		const lock = layout(home).versionsLock;
+		for (const start of [
+			async (h: Harness) => { await acceptedUpdate(h, new Supervisor(h.deps)); },
+			async (h: Harness) => { await new Supervisor(h.deps).start({ targetVersion: V2 }); },
+		]) {
+			const h = harness(base);
+			const held: string[] = [];
+			h.deps = {
+				...h.deps,
+				activationProblem: (v) => { held.push(`check ${v} ${fs.existsSync(lock)}`); return undefined; },
+				writeState: ((write) => (next: ServiceState) => {
+					if (next.update?.status === "pending" && !next.update.backup) held.push(`pending ${fs.existsSync(lock)}`);
+					write(next);
+				})(h.deps.writeState),
+			};
+			await start(h);
+			assert.deepEqual(held, [`check ${V2} true`, "pending true"]);
+			assert.equal(fs.existsSync(lock), false, "and lets it go");
+		}
+	});
+
 	it("an --allow-unverified trial survives a launcher restart: service-state.json keeps the flag", async () => {
 		const onDisk = (h: Harness): SupervisorDeps => ({ ...h.deps, readState: () => readState(home)!, writeState: (next) => writeState(home, next) });
 		writeState(home, { ...base, activeVersion: V2, previousVersion: V1 });

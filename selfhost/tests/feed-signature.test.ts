@@ -210,7 +210,7 @@ describe("feed signatures", () => {
 	});
 });
 
-function buildArchive(dir: string, version: string, extra: Record<string, string> = {}): { file: string; sha256: string } {
+function buildArchive(dir: string, version: string, extra: Record<string, string> = {}, links: Record<string, string> = {}): { file: string; sha256: string } {
 	const stage = fs.mkdtempSync(path.join(os.tmpdir(), "lh-stage-"));
 	fs.mkdirSync(path.join(stage, "node", "bin"), { recursive: true });
 	fs.writeFileSync(path.join(stage, "node", "bin", "node"), "#!/bin/sh\n");
@@ -218,7 +218,8 @@ function buildArchive(dir: string, version: string, extra: Record<string, string
 	fs.writeFileSync(path.join(stage, "server", "server.js"), `// ${version}\n`);
 	fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
 	for (const [name, contents] of Object.entries(extra)) fs.writeFileSync(path.join(stage, name), contents);
-	const file = path.join(dir, `lh-${version}-${Object.keys(extra).length}.tar.gz`);
+	for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(stage, name));
+	const file = path.join(dir, `lh-${version}-${Object.keys(extra).length}-${Object.keys(links).length}.tar.gz`);
 	execFileSync("tar", ["-czf", file, "-C", stage, "."]);
 	fs.rmSync(stage, { recursive: true, force: true });
 	return { file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
@@ -307,16 +308,57 @@ describe("staging from signed feeds", () => {
 		assert.equal(activationProblem(home, version), undefined);
 	});
 
-	it("a receipt vouches only for the folder it was written for", async () => {
+	it("a receipt vouches only for the folder holding its nonce", async () => {
 		const version = V("20261201", 10);
 		const { file, sha256 } = buildArchive(home, version);
 		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
 		assert.ok(readProvenance(home, version));
+		const nonce = fs.readFileSync(versionPaths(home, version).receiptNonce, "utf8");
 		// The folder is replaced later (an older updater after `lh use --allow-unverified`, by hand): the receipt stays behind.
 		fs.renameSync(versionPaths(home, version).dir, path.join(home, "moved"));
 		stageUnverified(version);
 		assert.equal(readProvenance(home, version), undefined);
 		assert.ok(activationProblem(home, version));
+		// Its archive brought a nonce file: any value but the one only this install has seen.
+		fs.writeFileSync(versionPaths(home, version).receiptNonce, `${"0".repeat(64)}\n`);
+		assert.equal(readProvenance(home, version), undefined);
+		// A link is not the folder's own file, even to the right value.
+		fs.rmSync(versionPaths(home, version).receiptNonce);
+		fs.writeFileSync(path.join(home, "nonce"), nonce);
+		fs.symlinkSync(path.join(home, "nonce"), versionPaths(home, version).receiptNonce);
+		assert.equal(readProvenance(home, version), undefined);
+	});
+
+	it("a receipt outlives a reboot: the folder's device, inode and birth time may all change", async () => {
+		const version = V("20261201", 15);
+		const { file, sha256 } = buildArchive(home, version);
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		const dir = versionPaths(home, version).dir;
+		// The same folder and bytes under a new inode and birth time, as after a remount or another boot's device numbers.
+		fs.cpSync(dir, `${dir}.copy`, { recursive: true });
+		fs.rmSync(dir, { recursive: true });
+		fs.renameSync(`${dir}.copy`, dir);
+		// Files written into the folder after the receipt (where birth time falls back to ctime) don't matter either.
+		fs.writeFileSync(versionPaths(home, version).complete, `${version}\n`);
+		fs.writeFileSync(versionPaths(home, version).assetSha256, `${sha256}\n`);
+		assert.equal(readProvenance(home, version)?.sha256, sha256);
+		assert.equal(activationProblem(home, version), undefined);
+	});
+
+	it("an archive's own .receipt-nonce is replaced by a fresh one, and a link there is never followed", async () => {
+		const version = V("20261201", 16);
+		const outside = path.join(home, "outside.txt");
+		fs.writeFileSync(outside, "keep\n");
+		const guessed = "1".repeat(64);
+		for (const archive of [buildArchive(home, version, { ".receipt-nonce": `${guessed}\n` }), buildArchive(home, version, {}, { ".receipt-nonce": outside })]) {
+			await stageVersion(home, archiveFeed(version, archive.file, archive.sha256), "linux-x64", { replaceStale: true });
+			const nonceFile = versionPaths(home, version).receiptNonce;
+			assert.ok(fs.lstatSync(nonceFile).isFile());
+			assert.match(fs.readFileSync(nonceFile, "utf8"), /^[0-9a-f]{64}\n$/);
+			assert.notEqual(fs.readFileSync(nonceFile, "utf8").trim(), guessed);
+			assert.equal(readProvenance(home, version)?.sha256, archive.sha256);
+		}
+		assert.equal(fs.readFileSync(outside, "utf8"), "keep\n");
 	});
 
 	it("reads a missing, unreadable or partial receipt as unverified, never as an error", async () => {
@@ -325,11 +367,15 @@ describe("staging from signed feeds", () => {
 		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
 		const receipt = receiptPath(home, version);
 		const good = JSON.parse(fs.readFileSync(receipt, "utf8")) as Record<string, unknown>;
-		for (const contents of ["", "{", "[]", "null", JSON.stringify({ ...good, sha256: "nope" }), JSON.stringify({ ...good, version: V("20261201", 7) }), JSON.stringify({ ...good, folder: undefined }), JSON.stringify({ ...good, folder: { dev: "1", ino: "2" } })]) {
+		for (const contents of ["", "{", "[]", "null", JSON.stringify({ ...good, sha256: "nope" }), JSON.stringify({ ...good, version: V("20261201", 7) }), JSON.stringify({ ...good, nonce: undefined }), JSON.stringify({ ...good, nonce: "0".repeat(64) }), JSON.stringify({ ...good, nonce: "short" })]) {
 			fs.writeFileSync(receipt, contents);
 			assert.equal(readProvenance(home, version), undefined, contents);
 			assert.match(activationProblem(home, version) ?? "", /^Update refused \(no signature\): version .* has no record of a verified update signature/);
 		}
+		fs.writeFileSync(receipt, JSON.stringify(good));
+		assert.ok(readProvenance(home, version));
+		fs.rmSync(versionPaths(home, version).receiptNonce);
+		assert.equal(readProvenance(home, version), undefined, "the folder's nonce file is gone");
 		fs.rmSync(receipt);
 		fs.mkdirSync(receipt);
 		assert.equal(readProvenance(home, version), undefined, "even a folder in its place");
@@ -341,6 +387,22 @@ describe("staging from signed feeds", () => {
 		assert.match(activationProblem(home, old) ?? "", /no record of a verified update signature/);
 		stageUnverified(PREVIEW);
 		assert.match(activationProblem(home, PREVIEW) ?? "", /^Update refused \(preview version\)/);
+	});
+
+	it("leaves a folder alone that became part of a switch while its archive downloaded", async () => {
+		const version = V("20261201", 14);
+		const from = V("20261130", 1);
+		stageUnverified(version);
+		writeState(home, { protocol: 1, activeVersion: from, badVersions: [] });
+		const { file, sha256 } = buildArchive(home, version);
+		// `lh use` starts a trial of the cached copy while the download is in flight.
+		const onProgress = (phase: string) => {
+			if (phase === "extracting") writeState(home, { protocol: 1, activeVersion: from, badVersions: [], update: { id: "u", fromVersion: from, targetVersion: version, status: "pending", at: 1 } });
+		};
+		await assert.rejects(stageVersion(home, archiveFeed(version, file, sha256), "linux-x64", { onProgress }), /started meanwhile, so .* folder is left as it is/);
+		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), "// old\n", "the trial's copy is untouched");
+		assert.deepEqual(fs.readdirSync(layout(home).versions), [version], "and the unpacked copy is cleared away");
+		assert.equal(fs.existsSync(layout(home).versionsLock), false, "the lock is let go");
 	});
 
 	it("never replaces the folder of either end of a pending switch", async () => {

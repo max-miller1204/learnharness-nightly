@@ -24,6 +24,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { withFileLock } from "./file-lock.ts";
 
 export const PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const PAIRING_CODE_LENGTH = 12;
@@ -37,9 +38,6 @@ export const NEVER_EXPIRES = "9999-12-31T23:59:59.999Z";
 export const CLI_SESSION_TTL_MS = 5 * 60_000;
 export const LAST_SEEN_INTERVAL_MS = 60_000;
 const PRUNE_AFTER_MS = 30 * 24 * 60 * 60_000;
-const LOCK_STALE_MS = 10_000;
-/** Longer than LOCK_STALE_MS, so a writer always outlasts a crashed one's lock. */
-const LOCK_WAIT_MS = 12_000;
 
 export type DeviceType = "desktop" | "mobile" | "tablet" | "bot" | "unknown";
 export type SessionMethod = "pairing" | "desktop" | "cli";
@@ -156,22 +154,6 @@ function readPairingFile(dataDir: string): PairingFile {
 	return readCached(files(dataDir).pairing, parsePairing, () => ({ version: 1, links: [] }));
 }
 
-const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-/** Take over a stale lock: move it aside under a unique name, and put it
- * back if it turned out to be a fresh one another writer just took. */
-function breakStaleLock(lock: string): void {
-	const aside = `${lock}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.stale`;
-	try { fs.renameSync(lock, aside); } catch { return; }
-	try {
-		if (Date.now() - fs.statSync(aside).mtimeMs <= LOCK_STALE_MS) {
-			try { fs.linkSync(aside, lock); } catch { /* another writer holds it now */ }
-		}
-	} finally {
-		fs.rmSync(aside, { force: true });
-	}
-}
-
 /** Thrown with `wait: false` when another writer holds the lock. The server
  * retries asynchronously (src/server/auth-routes.ts) instead of blocking its
  * event loop; `lh` and scripts wait synchronously. */
@@ -182,35 +164,12 @@ export class LockBusy extends Error {
 /** Write options every store write takes. */
 export type WriteOptions = { now?: number; wait?: boolean };
 
-/** Run `fn` holding auth/.lock. A lock older than 10 seconds is stale. With
- * `wait: false` it throws LockBusy at once when the lock is held. */
+/** Run `fn` holding auth/.lock (file-lock.ts). With `wait: false` it throws
+ * LockBusy at once when the lock is held. */
 function withLock<T>(dataDir: string, fn: () => T, options: { wait?: boolean } = {}): T {
 	const f = files(dataDir);
 	ensureDir(f.dir);
-	const deadline = Date.now() + LOCK_WAIT_MS;
-	let fd: number | undefined;
-	while (fd === undefined) {
-		try {
-			fd = fs.openSync(f.lock, "wx", 0o600);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			let age = 0;
-			try { age = Date.now() - fs.statSync(f.lock).mtimeMs; } catch { continue; }
-			if (age > LOCK_STALE_MS) { breakStaleLock(f.lock); continue; }
-			if (options.wait === false) throw new LockBusy();
-			if (Date.now() > deadline) throw new Error(`The login store is locked (${f.lock}).`);
-			sleepSync(15);
-		}
-	}
-	const held = fs.fstatSync(fd).ino;
-	try {
-		fs.writeSync(fd, `${process.pid}\n`);
-		return fn();
-	} finally {
-		fs.closeSync(fd);
-		// Only remove our own lock, never one a later writer took over.
-		try { if (fs.statSync(f.lock).ino === held) fs.rmSync(f.lock, { force: true }); } catch { /* already gone */ }
-	}
+	return withFileLock(f.lock, fn, { wait: options.wait, busy: () => new LockBusy(), timedOut: () => new Error(`The login store is locked (${f.lock}).`) });
 }
 
 function writeSessions(dataDir: string, sessions: SessionRecord[], now: number): void {

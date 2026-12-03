@@ -7,7 +7,9 @@ import { compareVersions, installedVersions, isExactVersion } from "./release.ts
 export const KEEP_VERSIONS = 3;
 
 /** Remove installed versions beyond the newest `keep`, never touching `protect`. Also clears stale
- *  .tmp and .install-<pid> folders, and receipts of versions no longer on disk. */
+ *  .tmp folders, .install-<pid> and .replaced-<pid> folders whose process has exited, receipts of
+ *  versions no longer on disk, and receipt temp files whose writer has exited. A version's
+ *  .receipt-nonce lives inside its folder and goes with it. */
 export function pruneVersions(home: string, protect: readonly (string | undefined)[], keep: number = KEEP_VERSIONS): string[] {
 	const keepSet = new Set(protect.filter((v): v is string => typeof v === "string"));
 	const installed = installedVersions(home).sort(compareVersions);
@@ -18,19 +20,21 @@ export function pruneVersions(home: string, protect: readonly (string | undefine
 	// Leftovers from an interrupted extraction, or an installer run that stopped.
 	try {
 		for (const name of fs.readdirSync(layout(home).versions)) {
-			const install = /^(.+)\.install-(\d+)$/.exec(name);
-			// An installer's copy only once that installer has exited.
-			const base = name.endsWith(".tmp") ? name.slice(0, -4) : install && !processAlive(Number(install[2])) ? install[1] : undefined;
+			const owned = /^(.+)\.(?:install|replaced)-(\d+)$/.exec(name);
+			// An installer's copy, or a folder moved aside to be replaced, only once its process has exited.
+			const base = name.endsWith(".tmp") ? name.slice(0, -4) : owned && !processAlive(Number(owned[2])) ? owned[1] : undefined;
 			if (base !== undefined && isExactVersion(base)) {
 				fs.rmSync(path.join(layout(home).versions, name), { recursive: true, force: true });
 			}
 		}
 	} catch { /* no versions dir yet */ }
-	// Receipts of versions no longer on disk.
+	// Receipts of versions no longer on disk, and temp files (writeFileDurably) whose writer exited.
 	try {
 		for (const name of fs.readdirSync(layout(home).receipts)) {
-			const version = name.endsWith(".json") ? name.slice(0, -5) : "";
-			if (!isExactVersion(version) || !fs.existsSync(versionDir(home, version))) fs.rmSync(path.join(layout(home).receipts, name), { force: true });
+			const receipt = /^(.+)\.json$/.exec(name);
+			const temp = /\.json\.(\d+)\.[0-9a-f]+\.tmp$/.exec(name);
+			const doomedFile = receipt ? isExactVersion(receipt[1]!) && !fs.existsSync(versionDir(home, receipt[1]!)) : temp ? !processAlive(Number(temp[1])) : false;
+			if (doomedFile) fs.rmSync(path.join(layout(home).receipts, name), { force: true });
 		}
 	} catch { /* no receipts yet */ }
 	return doomed;

@@ -5,7 +5,7 @@
  * installer and the frozen protocol.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -178,6 +178,28 @@ describe("staging", () => {
 		}
 		pruneVersions(home, [versions[0], versions[4]]);
 		assert.deepEqual(installedVersions(home), versions.filter((_, i) => [0, 3, 4].includes(i)).sort(compareVersions));
+	});
+
+	it("prunes only finished receipts of missing versions, and leftovers only once their process has exited", () => {
+		const dirs = layout(home);
+		const kept = V("20261116", 1);
+		const gone = V("20261116", 2);
+		fs.mkdirSync(path.join(dirs.versions, kept), { recursive: true });
+		fs.writeFileSync(versionPaths(home, kept).complete, `${kept}\n`);
+		const exited = spawnSync(process.execPath, ["-e", ""]).pid!;
+		fs.mkdirSync(dirs.receipts, { recursive: true });
+		const receipts = {
+			kept: `${kept}.json`,
+			orphan: `${gone}.json`,
+			// writeFileDurably's temp file of a receipt being written right now, for a version whose folder is being swapped in.
+			writing: `${gone}.json.${process.pid}.0a1b2c3d.tmp`,
+			abandoned: `${gone}.json.${exited}.0a1b2c3d.tmp`,
+		};
+		for (const name of Object.values(receipts)) fs.writeFileSync(path.join(dirs.receipts, name), "{}");
+		for (const name of [`${kept}.replaced-${process.pid}`, `${kept}.replaced-${exited}`, `${kept}.install-${exited}`]) fs.mkdirSync(path.join(dirs.versions, name));
+		pruneVersions(home, [kept]);
+		assert.deepEqual(fs.readdirSync(dirs.receipts).sort(), [receipts.kept, receipts.writing].sort());
+		assert.deepEqual(fs.readdirSync(dirs.versions).sort(), [kept, `${kept}.replaced-${process.pid}`].sort());
 	});
 });
 

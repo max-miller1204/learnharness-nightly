@@ -26,7 +26,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { EXIT_DATA_DIR_IN_USE, EXIT_RELAUNCH, LAUNCHER_PROTOCOL, parseChildMessage, type ParentMessage } from "./protocol.ts";
-import { compareVersions, isExactVersion, writeFileDurably, type ServiceState, type UpdateRecord } from "./release.ts";
+import { compareVersions, isExactVersion, withVersionsLock, writeFileDurably, type ServiceState, type UpdateRecord } from "./release.ts";
 import { layout } from "./paths.ts";
 
 export const HANDOFF_DELAY_MS = 2_000;
@@ -228,15 +228,20 @@ export class Supervisor {
 			reject("Only the active server can request an update.");
 			return;
 		}
-		const problem = this.#validate(target, { requireNewer: true, allowBad: false, allowUnverified: false });
-		if (problem) { reject(problem); return; }
 		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now() };
+		let problem: string | undefined;
 		try {
-			this.#save({ ...this.#state, update });
+			// Checked and recorded under the versions lock, so no folder is replaced in between.
+			problem = withVersionsLock(this.#deps.home, () => {
+				const problem = this.#validate(target, { requireNewer: true, allowBad: false, allowUnverified: false });
+				if (problem) return problem;
+				this.#save({ ...this.#state, update });
+				return undefined;
+			});
 		} catch (error) {
-			reject(error instanceof Error ? error.message : String(error));
-			return;
+			problem = error instanceof Error ? error.message : String(error);
 		}
+		if (problem) { reject(problem); return; }
 		child.send({ type: "update-accepted", updateId: update.id });
 		this.#deps.log(`[launcher] Update ${update.id}: ${update.fromVersion} -> ${target} accepted.`);
 		this.#setTimer(() => void this.#beginTrial(), HANDOFF_DELAY_MS);
@@ -249,17 +254,27 @@ export class Supervisor {
 			return;
 		}
 		const allowUnverified = request.allowUnverified === true;
-		const problem = this.#validate(target, { requireNewer: false, allowBad: request.allowBad === true, allowUnverified });
+		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now(), ...(allowUnverified ? { allowUnverified: true } : {}) };
+		let problem: string | undefined;
+		try {
+			// Checked and recorded under the versions lock, so no folder is replaced in between.
+			problem = withVersionsLock(this.#deps.home, () => {
+				const problem = this.#validate(target, { requireNewer: false, allowBad: request.allowBad === true, allowUnverified });
+				if (problem) return problem;
+				if (allowUnverified && this.#deps.activationProblem(target)) {
+					this.#deps.log(`[launcher] Switching to ${target} without a verified update signature, as \`--allow-unverified\` asked.`);
+				}
+				this.#save({ ...this.#state, update });
+				return undefined;
+			});
+		} catch (error) {
+			problem = error instanceof Error ? error.message : String(error);
+		}
 		if (problem) {
 			this.#deps.log(`[launcher] Requested switch to ${target} refused: ${problem}`);
 			this.#startActive();
 			return;
 		}
-		if (allowUnverified && this.#deps.activationProblem(target)) {
-			this.#deps.log(`[launcher] Switching to ${target} without a verified update signature, as \`--allow-unverified\` asked.`);
-		}
-		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now(), ...(allowUnverified ? { allowUnverified: true } : {}) };
-		this.#save({ ...this.#state, update });
 		update.backup = this.#deps.snapshot(`${update.fromVersion}-${update.id}`);
 		this.#save({ ...this.#state, update });
 		if (request.restoreBackup) {

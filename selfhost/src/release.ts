@@ -6,7 +6,7 @@
  *
  * Node built-ins only, erasable TypeScript only (see protocol.ts).
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -25,6 +25,7 @@ import {
 	verifyFeedSignature,
 	type FeedKey,
 } from "./feed-signature.ts";
+import { withFileLock } from "./file-lock.ts";
 import { layout, receiptPath, versionDir, versionPaths } from "./paths.ts";
 import { compareVersions, isExactVersion } from "./version-order.ts";
 
@@ -445,12 +446,15 @@ export function isInstalled(home: string, version: string): boolean {
  * What vouched for a version: a receipt in runtime/feed-receipts/<v>.json,
  * written only by staging code here, after the signed feed and the archive
  * verify, and never inside versions/ (an archive unpacked by any updater,
- * older ones included, can only write there). The receipt names the version
- * folder it was written for by device, inode and birth time, so a folder replaced or
- * created later (by an older updater, by hand) reads as unverified even when
- * a receipt for its version exists. A missing, unreadable or mismatched
- * receipt reads as unverified, never as an error: the launcher won't switch to
- * that version without `--allow-unverified`, and staging it again from a
+ * older ones included, can only write there). The receipt holds a random
+ * nonce, written at the same time into the version folder as .receipt-nonce
+ * after the archive was unpacked there, over any file of that name the archive
+ * brought. Every updater, older ones included, unpacks into a new folder and
+ * renames it into place, so a folder replaced later (by an older updater, by
+ * hand) holds only what its archive brought: never the nonce, which nothing
+ * outside this install has seen. A missing, unreadable or mismatched receipt
+ * or nonce reads as unverified, never as an error: the launcher won't switch
+ * to that version without `--allow-unverified`, and staging it again from a
  * verified feed writes a new receipt.
  */
 export interface ProvenanceRecord {
@@ -466,16 +470,17 @@ export interface ProvenanceRecord {
 }
 
 interface Receipt extends ProvenanceRecord {
-	/** versions/<v> when the receipt was written: device, inode and birth time (ns; 0 where the
-	 *  filesystem keeps none), as decimal strings. An inode freed by a delete can be reused; the
-	 *  birth time tells the new folder apart. */
-	folder: { dev: string; ino: string; birth: string };
+	/** 32 random bytes as hex, also in versions/<v>/.receipt-nonce. */
+	nonce: string;
 }
 
-function folderIdentity(dir: string): Receipt["folder"] | undefined {
+/** versions/<v>/.receipt-nonce, when it is a plain file holding a nonce. */
+function folderNonce(home: string, version: string): string | undefined {
+	const file = versionPaths(home, version).receiptNonce;
 	try {
-		const stat = fs.statSync(dir, { bigint: true });
-		return stat.isDirectory() ? { dev: String(stat.dev), ino: String(stat.ino), birth: String(stat.birthtimeNs) } : undefined;
+		if (!fs.lstatSync(file).isFile()) return undefined;
+		const value = fs.readFileSync(file, "utf8").trim();
+		return /^[0-9a-f]{64}$/.test(value) ? value : undefined;
 	} catch {
 		return undefined;
 	}
@@ -489,20 +494,63 @@ export function readProvenance(home: string, version: string): ProvenanceRecord 
 		return undefined;
 	}
 	if (!isRecord(value)) return undefined;
-	const { sha256, keyId, keyName, signedAt, feedSha256, verifiedAt, folder } = value;
+	const { sha256, keyId, keyName, signedAt, feedSha256, verifiedAt, nonce } = value;
 	const hex = (v: unknown, length: number) => typeof v === "string" && new RegExp(`^[0-9a-f]{${length}}$`).test(v);
 	if (value.version !== version || !hex(sha256, 64) || !hex(keyId, 16) || !hex(feedSha256, 64) || typeof keyName !== "string" || typeof signedAt !== "string") return undefined;
-	const now = folderIdentity(versionDir(home, version));
-	if (!isRecord(folder) || !now || folder.dev !== now.dev || folder.ino !== now.ino || folder.birth !== now.birth) return undefined;
+	if (!hex(nonce, 64) || folderNonce(home, version) !== nonce) return undefined;
 	return { version, sha256: sha256 as string, keyId: keyId as string, keyName, signedAt, feedSha256: feedSha256 as string, verifiedAt: typeof verifiedAt === "number" ? verifiedAt : 0 };
 }
 
-/** Write the receipt for versions/<v> as it is now on disk. */
+/** Write the receipt for versions/<v> as it is now on disk: a fresh nonce into the folder, over
+ *  whatever an archive put at that name, then the receipt holding the same nonce. */
 function writeReceipt(home: string, record: ProvenanceRecord): void {
-	const folder = folderIdentity(versionDir(home, record.version));
-	if (!folder) throw new Error(`Version ${record.version} has no folder to vouch for.`);
-	const receipt: Receipt = { ...record, folder };
+	const file = versionPaths(home, record.version).receiptNonce;
+	const nonce = randomBytes(32).toString("hex");
+	fs.rmSync(file, { recursive: true, force: true });
+	// wx: a link put at this name after the rm is never followed.
+	const fd = fs.openSync(file, "wx", 0o600);
+	try {
+		fs.writeSync(fd, `${nonce}\n`);
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+	const receipt: Receipt = { ...record, nonce };
 	writeFileDurably(receiptPath(home, record.version), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+/** Run `fn` holding runtime/versions.lock: version folders are replaced, and the launcher checks a
+ *  switch's target and records it as pending, only under it. */
+export function withVersionsLock<T>(home: string, fn: () => T): T {
+	const lock = layout(home).versionsLock;
+	return withFileLock(lock, fn, { timedOut: () => new Error(`Another LearnHarness process is replacing a version or starting a switch (${lock} is held); try again.`) });
+}
+
+/**
+ * Put `source` (an unpacked copy beside versions/) in place as versions/<v>, holding the versions
+ * lock: the state is read again there, and a version that became active or either end of a
+ * pending switch meanwhile is left as it is. The old folder is moved aside and removed after the
+ * lock is let go. With a record, the receipt is written; with `complete`, .install-complete.
+ */
+function replaceVersionFolder(home: string, version: string, source: string, record: ProvenanceRecord | undefined, complete: boolean): void {
+	const final = versionDir(home, version);
+	const aside = `${final}.replaced-${process.pid}`;
+	withVersionsLock(home, () => {
+		const state = readStateTolerantly(home);
+		if (fs.existsSync(final) && versionsInUse(state).has(version)) {
+			throw new Error(state?.activeVersion === version
+				? `${version} became the running version meanwhile; its folder is left as it is.`
+				: `a switch between ${state?.update?.fromVersion} and ${state?.update?.targetVersion} started meanwhile, so ${version}'s folder is left as it is. Try again once \`lh status\` shows it finished.`);
+		}
+		// The old receipt goes first: a crash past this point leaves the version unverified.
+		removeReceipt(home, version);
+		fs.rmSync(aside, { recursive: true, force: true });
+		if (fs.existsSync(final)) fs.renameSync(final, aside);
+		fs.renameSync(source, final);
+		if (record) writeReceipt(home, record);
+		if (complete) writeFileDurably(versionPaths(home, version).complete, `${version}\n`);
+	});
+	fs.rmSync(aside, { recursive: true, force: true });
 }
 
 export function removeReceipt(home: string, version: string): void {
@@ -646,12 +694,8 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 		const declared = fs.readFileSync(path.join(temp, "VERSION"), "utf8").trim();
 		if (declared !== version) throw new Error(`Archive declares version ${declared}, expected ${version}.`);
 		fs.writeFileSync(path.join(temp, path.basename(paths.assetSha256)), `${asset.sha256}\n`);
-		// The old receipt goes first: a crash past this point leaves the version unverified.
-		removeReceipt(home, version);
-		fs.rmSync(final, { recursive: true, force: true });
-		fs.renameSync(temp, final);
-		if (provenance) writeReceipt(home, { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() });
-		writeFileDurably(paths.complete, `${version}\n`);
+		const record = provenance && { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
+		replaceVersionFolder(home, version, temp, record, true);
 	} catch (error) {
 		fs.rmSync(temp, { recursive: true, force: true });
 		throw error;
@@ -690,10 +734,7 @@ export function installStagedVersion(home: string, feed: LatestFeed, arch: Arch,
 		throw new Error(`a switch between ${state?.update?.fromVersion} and ${state?.update?.targetVersion} is under way. Run the installer again once \`lh status\` shows it finished.`);
 	}
 	fs.writeFileSync(path.join(source, path.basename(versionPaths(home, version).assetSha256)), `${asset.sha256}\n`);
-	removeReceipt(home, version);
-	fs.rmSync(final, { recursive: true, force: true });
-	fs.renameSync(source, final);
 	const record: ProvenanceRecord = { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
-	writeReceipt(home, record);
+	replaceVersionFolder(home, version, source, record, false);
 	return record;
 }
