@@ -32,7 +32,7 @@ Installs activate code only from a feed that carries a valid Ed25519 signature f
 2. **sign** runs in the `release-signing` environment with no token permissions. It checks out nothing and runs no repo or build code: its steps are artifact downloads, one inline Node script that uses only Node built-ins, and an artifact upload. It reads only this run's archives and unsigned feed, recomputes every archive's SHA-256, refuses a feed that lists an archive the run didn't build or leaves one out, adds `signedAt` and `track`, signs, and checks its own signature. `tests/nightly-workflow.test.ts` holds the job to this shape.
 3. **release** verifies the signed feed with the trusted keys (`selfhost/scripts/verify-feed.ts`) before it touches any release, then publishes the archives, `latest.json` and `latest.json.sig`, and points `nightly` at them together with an `install.sh` stamped with the trusted keys.
 
-`feed-check.yml` repairs the `nightly` pointer with `selfhost/scripts/feed-check.ts`, run from `main`: it promotes only a feed whose signature verifies, tries the next newest nightly when the newest is invalid, and never replaces a pointer that verifies with one that doesn't.
+`feed-check.yml` repairs the `nightly` pointer with `selfhost/scripts/feed-check.ts`, run from `main`: it checks every published nightly the release list returns (up to 100), promotes the highest signed version among the feeds that verify, whatever order the releases were published in, and never replaces a pointer that verifies with one that doesn't or with an older or the same version.
 
 ### What installs check
 

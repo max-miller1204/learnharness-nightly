@@ -35,7 +35,7 @@ jobs:
       group: nightly-feed
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -60,11 +60,17 @@ jobs:
           fetch nightly "$work/pointer"
           args=(--pointer "$work/pointer")
           declare -A dirs
-          # The ten newest published nightlies, newest first: a candidate that
-          # doesn't verify is skipped for the next.
+          # Every published nightly the list returns, in any order: feed-check.ts
+          # promotes the highest signed version among the feeds that verify, so
+          # when a release was published says nothing. nightly.yml keeps the newest 30;
+          # past 100 the rest are left out, with a warning.
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName \
+            --jq '.[].tagName | select(test("^v.*-nightly\\."))' > "$work/tags"
+          if [ "$(wc -l < "$work/tags")" -gt 100 ]; then
+            echo "::warning::$(wc -l < "$work/tags") nightly releases; checking the first 100 the list returns."
+          fi
           i=0
-          for tag in $(gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,publishedAt \
-            --jq '[.[] | select(.isDraft | not) | select(.tagName | test("^v.*-nightly\\."))] | sort_by(.publishedAt) | reverse | .[:10] | .[].tagName'); do
+          for tag in $(head -n 100 "$work/tags"); do
             i=$((i + 1))
             fetch "$tag" "$work/candidate-$i"
             args+=(--candidate "$tag=$work/candidate-$i")

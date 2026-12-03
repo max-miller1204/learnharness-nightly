@@ -118,6 +118,14 @@ describe("the nightly's signing job", () => {
 		assert.match(text, /gh release upload nightly "\$dir\/latest\.json" "\$dir\/latest\.json\.sig"/);
 		assert.doesNotMatch(text, /\.sha256/, "a release's own checksum files vouch for nothing");
 	});
+
+	it("feed-check weighs every nightly the release list returns, not the few published last", () => {
+		const text = workflowText("feed-check.yml");
+		assert.match(text, /gh release list -R "\$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts/);
+		assert.match(text, /head -n 100 "\$work\/tags"/, "a bound well above the 30 nightlies kept");
+		assert.doesNotMatch(text, /publishedAt/, "when a release was published decides nothing: feed-check.ts orders by signed version");
+		assert.doesNotMatch(text, /\.\[:\d+\]/, "no cut to the newest few");
+	});
 });
 
 describe("the signing script", () => {

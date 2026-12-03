@@ -2,8 +2,9 @@
  * feed-check.yml's decision (docs/decisions/0001-signed-self-host-updates.md):
  * which feed the `nightly` pointer should hold. Only a feed whose signature
  * verifies with this build's trusted keys is ever promoted, so a signed
- * pointer is never replaced by an unsigned one. Candidates come newest first;
- * an invalid one is skipped for the next.
+ * pointer is never replaced by an unsigned one. Every candidate is checked,
+ * in any order: the one promoted is the highest version named by a feed that
+ * verifies, never one older than or the same as a pointer that verifies.
  *
  *   node selfhost/scripts/feed-check.ts --pointer <dir> [--candidate <tag>=<dir> ...]
  *
@@ -44,8 +45,7 @@ export function chooseFeed(pointer: FeedFiles | undefined, candidates: readonly 
 		try {
 			const feed = check(candidate);
 			if (feed.tag !== candidate.tag) throw new Error(`its feed names ${feed.tag}.`);
-			chosen = { tag: candidate.tag, feed, files: candidate };
-			break;
+			if (!chosen || compareVersions(feed.version, chosen.feed.version) > 0) chosen = { tag: candidate.tag, feed, files: candidate };
 		} catch (error) {
 			notes.push(`${candidate.tag} is skipped: ${(error as Error).message}`);
 		}

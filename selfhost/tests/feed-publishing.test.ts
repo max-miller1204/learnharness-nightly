@@ -1,9 +1,9 @@
 /**
  * Publishing signed feeds (docs/decisions/0001-signed-self-host-updates.md):
  * make-feed carries the previous feed's notes over only when its signature
- * verifies, and feed-check promotes only a signed feed, trying the next
- * newest when the newest is invalid and never replacing a signed pointer
- * with an unsigned one. Signed with throwaway keys (signed-feeds.ts).
+ * verifies, and feed-check promotes only a signed feed, the highest signed
+ * version among the candidates that verify, never replacing a signed pointer
+ * with an unsigned or older one. Signed with throwaway keys (signed-feeds.ts).
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -66,6 +66,19 @@ describe("feed-check", () => {
 		assert.equal(decision.action === "promote" && decision.tag, `v${V(2)}`);
 		assert.ok(decision.notes.some((note) => /v0\.7\.0-nightly\.20261201\.3 is skipped: Update refused \(no signature\)/.test(note)));
 		assert.ok(decision.notes.some((note) => /is skipped: Update refused \(unknown key\)/.test(note)));
+	});
+
+	it("promotes the highest signed version whatever order the releases come in, so a republished older release can't win", () => {
+		// The list as a republish leaves it: the older release published last, so first.
+		const decision = choose(candidate(V(1), testKeys.current, false), [candidate(V(2)), candidate(V(4), testKeys.unknown), candidate(V(3)), candidate(V(1))]);
+		assert.equal(decision.action, "promote");
+		assert.equal(decision.action === "promote" && decision.tag, `v${V(3)}`);
+		assert.ok(decision.notes.some((note) => note.startsWith(`v${V(4)} is skipped: Update refused (unknown key)`)), "an unverified higher version is named and passed over");
+		for (const order of [[candidate(V(2)), candidate(V(3))], [candidate(V(3)), candidate(V(2))]]) {
+			const kept = choose(candidate(V(3)), order);
+			assert.equal(kept.action, "keep", "a pointer that verifies is never moved back to an older signed version");
+			assert.equal(kept.action === "keep" && kept.version, V(3));
+		}
 	});
 
 	it("never replaces a signed pointer with an unsigned feed, nor with an older or the same one", () => {
