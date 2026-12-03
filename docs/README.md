@@ -18,6 +18,8 @@
 - [Tool-content recovery](tool-content-recovery.md) — display-only recovery of model-authored escaping defects.
 - [Fork workflow](fork-workflow.md): the upstream Sync PR, importing upstream PRs, and repository setup.
 - [Fork roadmap](fork-roadmap.md): work considered for this fork and deliberately deferred.
+- [Decisions](decisions/): recorded design decisions, starting with [signed self-host updates](decisions/0001-signed-self-host-updates.md).
+- [Invariants](invariants.md): properties every release must keep, and what enforces them.
 - [Desktop builds and releases](desktop-release.md) — packaging, release gates, and updates.
 
 ## Teaching method

@@ -1,8 +1,9 @@
 /**
  * The launcher state machine (selfhost/src/supervisor.ts) driven with a
  * fake server child and fake timers: request validation, trial, commit,
- * rollback, resume, exit-78 waiting, deliberate stop, and the
- * launcher-protocol relaunch.
+ * rollback, resume, exit-78 waiting, deliberate stop, the
+ * launcher-protocol relaunch, and the verified-signature gate on every switch
+ * (docs/invariants.md INV-UPDATE-1).
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -11,7 +12,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { EXIT_DATA_DIR_IN_USE, EXIT_RELAUNCH, LAUNCHER_PROTOCOL, type ParentMessage } from "../src/protocol.ts";
 import { layout } from "../src/paths.ts";
-import type { ServiceState } from "../src/release.ts";
+import { readState, writeState, type ServiceState } from "../src/release.ts";
 import { HANDOFF_DELAY_MS, HEALTH_RETRY_MS, PREPARED_TIMEOUT_MS, Supervisor, type ChildHandle, type ChildRole, type SupervisorDeps } from "../src/supervisor.ts";
 
 const V1 = "0.6.1-nightly.20261116.1";
@@ -57,6 +58,8 @@ interface Harness {
 	setDataFolderFree: (free: boolean) => void;
 	setMinProtocol: (n: number) => void;
 	setSelftest: (ok: boolean) => void;
+	/** Versions with no verified-signature record (release.ts activationProblem). */
+	setUnverified: (versions: string[]) => void;
 }
 
 let home: string;
@@ -71,6 +74,7 @@ function harness(initial: ServiceState, installed: string[] = [V1, V2, V3]): Har
 	let dataFree = true;
 	let minProtocol = 1;
 	let selftest = true;
+	let unverified: string[] = [];
 	let nextId = 1;
 	const h: Harness = {
 		children: [],
@@ -94,6 +98,7 @@ function harness(initial: ServiceState, installed: string[] = [V1, V2, V3]): Har
 		setDataFolderFree: (f) => { dataFree = f; },
 		setMinProtocol: (n) => { minProtocol = n; },
 		setSelftest: (ok) => { selftest = ok; },
+		setUnverified: (versions) => { unverified = versions; },
 		deps: undefined as unknown as SupervisorDeps,
 	};
 	h.deps = {
@@ -101,6 +106,7 @@ function harness(initial: ServiceState, installed: string[] = [V1, V2, V3]): Har
 		readState: () => structuredClone(state),
 		writeState: (next) => { state = structuredClone(next); },
 		isInstalled: (v) => installed.includes(v),
+		activationProblem: (v) => unverified.includes(v) ? `Update refused (no signature): version ${v} has no record of a verified update signature.` : undefined,
 		spawnChild: (version, role, trialUpdateId) => { const c = new FakeChild(version, role, trialUpdateId); h.children.push(c); return c; },
 		health: async () => health,
 		freeBytes: () => free,
@@ -168,6 +174,7 @@ describe("launcher supervisor", () => {
 		["a version that isn't installed", "0.6.1-nightly.20261119.4", () => {}, /missing/],
 		["a version marked bad", V2, (h: Harness) => { h.deps.writeState({ ...base, badVersions: [V2] }); }, /failed to start earlier/],
 		["an update without disk space for the snapshot", V2, (h: Harness) => h.setSpace("Not enough disk space"), /Not enough disk space/],
+		["a version with no verified update signature", V2, (h: Harness) => h.setUnverified([V2]), /Update refused \(no signature\)/],
 	] as const) {
 		it(`rejects ${label} and keeps the old server running`, async () => {
 			const h = harness(base);
@@ -368,5 +375,104 @@ describe("launcher supervisor", () => {
 		await flush(); await flush(); await flush();
 		assert.deepEqual(h.exits, []);
 		assert.ok(h.logs.some((l) => l.includes("launcher update failed")));
+	});
+
+	it("never resumes a pending trial whose target has no verified update signature: restores the snapshot, starts the active version, doesn't mark it bad", async () => {
+		const backup = path.join(layout(home).backups, "pre");
+		fs.mkdirSync(backup, { recursive: true });
+		const h = harness({ ...base, update: { id: "u1", fromVersion: V1, targetVersion: V2, status: "pending", at: 1, backup } });
+		h.setUnverified([V2]);
+		await new Supervisor(h.deps).start();
+		assert.equal(h.children.length, 1);
+		assert.equal(h.last().version, V1);
+		assert.equal(h.last().role, "active");
+		assert.deepEqual(h.restored, [backup]);
+		assert.equal(h.state().update?.status, "failed");
+		assert.match(h.state().update?.reason ?? "", /no signature/);
+		assert.deepEqual(h.state().badVersions, [], "staged again from a signed feed, it can be offered again");
+	});
+
+	it("resumes a pending trial that `lh use --allow-unverified` started", async () => {
+		const h = harness({ ...base, update: { id: "u1", fromVersion: V1, targetVersion: V2, status: "pending", at: 1, allowUnverified: true } });
+		h.setUnverified([V2]);
+		await new Supervisor(h.deps).start();
+		assert.equal(h.last().role, "trial");
+		assert.equal(h.last().version, V2);
+	});
+
+	it("checks a switch's target and records it as pending under the versions lock, so no folder is replaced in between", async () => {
+		const lock = layout(home).versionsLock;
+		for (const start of [
+			async (h: Harness) => { await acceptedUpdate(h, new Supervisor(h.deps)); },
+			async (h: Harness) => { await new Supervisor(h.deps).start({ targetVersion: V2 }); },
+		]) {
+			const h = harness(base);
+			const held: string[] = [];
+			h.deps = {
+				...h.deps,
+				activationProblem: (v) => { held.push(`check ${v} ${fs.existsSync(lock)}`); return undefined; },
+				writeState: ((write) => (next: ServiceState) => {
+					if (next.update?.status === "pending" && !next.update.backup) held.push(`pending ${fs.existsSync(lock)}`);
+					write(next);
+				})(h.deps.writeState),
+			};
+			await start(h);
+			assert.deepEqual(held, [`check ${V2} true`, "pending true"]);
+			assert.equal(fs.existsSync(lock), false, "and lets it go");
+		}
+	});
+
+	it("an --allow-unverified trial survives a launcher restart: service-state.json keeps the flag", async () => {
+		const onDisk = (h: Harness): SupervisorDeps => ({ ...h.deps, readState: () => readState(home)!, writeState: (next) => writeState(home, next) });
+		writeState(home, { ...base, activeVersion: V2, previousVersion: V1 });
+		const first = harness({ ...base, activeVersion: V2, previousVersion: V1 });
+		first.setUnverified([V1]);
+		await new Supervisor(onDisk(first)).start({ targetVersion: V1, allowBad: true, allowUnverified: true });
+		assert.equal(first.last().role, "trial");
+		assert.equal(readState(home)?.update?.allowUnverified, true, "written and read back");
+		// The service restarts mid-trial: a new launcher reads the pending update from disk.
+		const second = harness(readState(home)!);
+		second.setUnverified([V1]);
+		await new Supervisor(onDisk(second)).start();
+		assert.equal(second.last().role, "trial", "the approved trial resumes, not refused");
+		assert.equal(second.last().version, V1);
+		assert.equal(readState(home)?.update?.status, "pending");
+	});
+
+	it("lh use / rollback: refuses an unverified version unless --allow-unverified, which it records on the update", async () => {
+		const refused = harness({ ...base, activeVersion: V2, previousVersion: V1 });
+		refused.setUnverified([V1]);
+		await new Supervisor(refused.deps).start({ targetVersion: V1, allowBad: true });
+		assert.equal(refused.last().version, V2, "the active version keeps running");
+		assert.equal(refused.last().role, "active");
+		assert.equal(refused.state().update, undefined);
+		assert.ok(refused.logs.some((l) => /refused: Update refused \(no signature\)/.test(l)));
+
+		const allowed = harness({ ...base, activeVersion: V2, previousVersion: V1 });
+		allowed.setUnverified([V1]);
+		await new Supervisor(allowed.deps).start({ targetVersion: V1, allowBad: true, allowUnverified: true });
+		assert.equal(allowed.last().role, "trial");
+		assert.equal(allowed.last().version, V1);
+		assert.equal(allowed.state().update?.allowUnverified, true);
+		assert.ok(allowed.logs.some((l) => l.includes("without a verified update signature")));
+	});
+
+	it("the active version always starts, verified or not (a release taken before this install checked signatures)", async () => {
+		const h = harness(base);
+		h.setUnverified([V1]);
+		await new Supervisor(h.deps).start();
+		assert.equal(h.last().version, V1);
+		assert.equal(h.last().role, "active");
+	});
+
+	it("rolls back a failed trial of an unverified version as before (the automatic rollback is unchanged)", async () => {
+		const h = harness({ ...base, activeVersion: V2, previousVersion: V1 });
+		h.setUnverified([V1, V2]);
+		await new Supervisor(h.deps).start({ targetVersion: V1, allowBad: true, allowUnverified: true });
+		h.last().exit(1);
+		await flush(); await flush();
+		assert.equal(h.state().update?.status, "rolled-back");
+		assert.equal(h.last().version, V2);
+		assert.equal(h.last().role, "active");
 	});
 });

@@ -70,6 +70,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { SIGNATURE_ASSET } from "../selfhost/src/feed-signature.ts";
 
 const require = createRequire(import.meta.url);
 const yaml = require("js-yaml") as { load(source: string): unknown };
@@ -92,6 +93,10 @@ export type ExpectedAssets = {
 	mac: { dmg: string; zip: string; feed: string };
 	win: { exe: string; feed: string };
 	linux: { appImage: string; deb: string; feed: string };
+	/** The self-host feed a nightly also holds (scripts/verify-nightly.ts): latest.json and its
+	 *  detached Ed25519 signature (docs/decisions/0001-signed-self-host-updates.md). Not in `files`,
+	 *  which is the desktop builder's output. */
+	selfhostFeed: { feed: string; signature: string };
 	/** Every asset name the draft must hold, and no others. */
 	files: string[];
 };
@@ -140,6 +145,7 @@ export function expectedAssets(version: string, appImageOnly = false): ExpectedA
 		mac,
 		win,
 		linux,
+		selfhostFeed: { feed: "latest.json", signature: SIGNATURE_ASSET },
 		files: [mac.dmg, mac.zip, win.exe, linux.appImage, ...(appImageOnly ? [] : [linux.deb]), ...blockmaps, mac.feed, win.feed, linux.feed],
 	};
 }

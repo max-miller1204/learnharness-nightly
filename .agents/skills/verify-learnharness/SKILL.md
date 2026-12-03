@@ -128,6 +128,13 @@ For those, run their own tests (`node --test selfhost/tests/*.test.ts`,
 `cd apps/mobile && npm test`) and say in the handover that the surface was not
 driven.
 
+Signed self-host updates are checked by hand against a test-key build and the
+feed fixture (`mise run feed:keys`, `selfhost:test-build`, `feed:publish`,
+`feed:serve`; [docs/self-hosting.md](../../../docs/self-hosting.md#testing-signed-updates)),
+on a throwaway `LH_HOME` and `LH_SERVICE_NAME`. In the browser, a refused
+update shows in Settings → General as `update-problem` and a stale feed as
+`update-feed-warning`.
+
 ## Evidence
 
 Every run writes `.e2e/report.json`; a failed test gets

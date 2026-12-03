@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
-import { LAUNCHER_PROTOCOL, MIN_LAUNCHER_PROTOCOL } from "../src/protocol.ts";
+import { FEED_SIGNATURES, LAUNCHER_PROTOCOL, MIN_LAUNCHER_PROTOCOL } from "../src/protocol.ts";
 import { ARCHES, isExactVersion } from "../src/release.ts";
 
 const { values } = parseArgs({
@@ -56,7 +56,7 @@ try {
 	fs.copyFileSync(path.join(selfhostDir, "lh.sh"), path.join(stage, "lh"));
 	fs.chmodSync(path.join(stage, "lh"), 0o755);
 	fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
-	fs.writeFileSync(path.join(stage, "PROTOCOL.json"), `${JSON.stringify({ launcherProtocol: LAUNCHER_PROTOCOL, minLauncherProtocol: MIN_LAUNCHER_PROTOCOL })}\n`);
+	fs.writeFileSync(path.join(stage, "PROTOCOL.json"), `${JSON.stringify({ launcherProtocol: LAUNCHER_PROTOCOL, minLauncherProtocol: MIN_LAUNCHER_PROTOCOL, feedSignatures: FEED_SIGNATURES })}\n`);
 
 	fs.mkdirSync(outDir, { recursive: true });
 	const name = `learnharness-${version}-${arch}.tar.gz`;

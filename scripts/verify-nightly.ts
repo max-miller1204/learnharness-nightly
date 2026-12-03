@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { ARCHES, parseFeed } from "../selfhost/src/release.ts";
+import { ARCHES, verifyFeedBytes } from "../selfhost/src/release.ts";
 import { expectedAssets, feedExpectations, verifyAssets, verifyMetadataFiles, type ReleaseAsset } from "./verify-release.ts";
 
 const [version, sha, repository, desktopDir, serverDir, draftPath] = process.argv.slice(2);
@@ -12,12 +12,13 @@ if (!version || !sha || !repository || !desktopDir || !serverDir || !draftPath) 
 if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("SHA must be a full 40-character commit hash");
 const tag = `v${version}`;
 const read = (dir: string, name: string) => readFileSync(resolve(dir, name), "utf8");
-const feed = parseFeed(JSON.parse(read(serverDir, "latest.json")));
+const desktop = expectedAssets(version, true);
+// The signing job's output must verify with the keys installs trust (selfhost/src/trusted-keys.ts).
+const feed = verifyFeedBytes(readFileSync(resolve(serverDir, desktop.selfhostFeed.feed)), read(serverDir, desktop.selfhostFeed.signature));
 if (feed.tag !== tag || feed.version !== version || feed.sha !== sha) {
 	throw new Error("Nightly pointer does not identify this build");
 }
-const desktop = expectedAssets(version, true);
-const server = ["latest.json"];
+const server = [desktop.selfhostFeed.feed, desktop.selfhostFeed.signature];
 const archiveHashes = new Map<string, string>();
 for (const arch of ARCHES) {
 	const name = `learnharness-${version}-${arch}.tar.gz`;

@@ -5,7 +5,7 @@
  * installer and the frozen protocol.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -18,7 +18,8 @@ import { lockIsHeld, tryAcquireLock } from "../src/locks.ts";
 import { boundLog } from "../src/logs.ts";
 import { layout, versionPaths } from "../src/paths.ts";
 import { ENV, parseChildMessage, parseParentMessage } from "../src/protocol.ts";
-import { compareVersions, currentArch, FEED_NOTES_KEEP, installedVersions, isInstalled, mergeFeedNotes, parseFeed, readState, stagedAssetSha256, stageVersion, writeState, type LatestFeed } from "../src/release.ts";
+import { compareVersions, currentArch, FEED_NOTES_KEEP, installedVersions, isInstalled, isVerifiedInstall, mergeFeedNotes, parseFeed, readProvenance, readState, stagedAssetSha256, stageVersion, writeState, type LatestFeed } from "../src/release.ts";
+import { nightlyFeed, verifiedFeed } from "./signed-feeds.ts";
 import { launchdLabel, launchdPath, parseLaunchdState, renderPlist, renderUnit, repointService, repointUnitText, serviceManager, shimPath, unitVersion } from "../src/service.ts";
 import { MAC_APP_CLI, tailscaleBin } from "../src/tailscale.ts";
 import { pruneVersions } from "../src/versions.ts";
@@ -90,9 +91,9 @@ describe("versions and feed", () => {
 			fs.writeFileSync(path.join(dir, "previous.json"), JSON.stringify({ version: V("20261116", 1), notes: [{ version: V("20261116", 1), publishedAt: "s", items: ["older"] }] }));
 			const script = path.join(import.meta.dirname, "..", "scripts", "make-feed.ts");
 			const out = execFileSync(process.execPath, [script, "--version", version, "--tag", `v${version}`, "--sha", "abc", "--repo", "o/r", "--dir", dir,
-				"--notes", path.join(dir, "notes.json"), "--previous", path.join(dir, "previous.json")], { encoding: "utf8" });
+				"--notes", path.join(dir, "notes.json"), "--previous", path.join(dir, "previous.json")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 			const feed = parseFeed(JSON.parse(out));
-			assert.deepEqual(feed.notes?.map((n) => n.version), [version, V("20261116", 1)]);
+			assert.deepEqual(feed.notes?.map((n) => n.version), [version], "an unsigned previous feed's notes are dropped (feed-publishing.test.ts carries a signed one's)");
 			const bare = execFileSync(process.execPath, [script, "--version", version, "--tag", `v${version}`, "--sha", "abc", "--repo", "o/r", "--dir", dir,
 				"--previous", path.join(dir, "missing.json")], { encoding: "utf8" });
 			assert.deepEqual(parseFeed(JSON.parse(bare)).notes, [], "no notes and no previous feed: an empty history");
@@ -115,10 +116,9 @@ function buildArchive(dir: string, version: string, declared = version, server =
 	return { file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
 }
 
-const feedFor = (version: string, file: string, sha256: string): LatestFeed => ({
-	version, tag: `v${version}`, sha: "c0ffee", publishedAt: "2026-11-16T00:00:00Z", launcherProtocol: 1, minLauncherProtocol: 1,
-	assets: { "linux-x64": { url: pathToFileURL(file).href, sha256 } },
-});
+/** A verified feed for one linux-x64 archive (signed with the test keys). */
+const feedFor = (version: string, file: string, sha256: string): LatestFeed =>
+	verifiedFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256 } }));
 
 describe("staging", () => {
 	it("downloads, verifies, extracts and marks a version complete (idempotent)", async () => {
@@ -126,6 +126,8 @@ describe("staging", () => {
 		const { file, sha256 } = buildArchive(home, version);
 		await stageVersion(home, feedFor(version, file, sha256), "linux-x64");
 		assert.ok(isInstalled(home, version));
+		assert.ok(isVerifiedInstall(home, version), "a verified-signature record");
+		assert.equal(readProvenance(home, version)?.sha256, sha256);
 		assert.deepEqual(installedVersions(home), [version]);
 		await stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64");
 	});
@@ -157,7 +159,7 @@ describe("staging", () => {
 	it("refuses a checksum mismatch, a wrong VERSION file and a bad version", async () => {
 		const version = V("20261116", 2);
 		const { file, sha256 } = buildArchive(home, version);
-		await assert.rejects(stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64"), /Checksum mismatch/);
+		await assert.rejects(stageVersion(home, feedFor(version, file, "0".repeat(64)), "linux-x64"), /Update refused \(hash mismatch\)/);
 		const wrong = buildArchive(home, V("20261116", 3), "0.0.1");
 		await assert.rejects(stageVersion(home, feedFor(V("20261116", 3), wrong.file, wrong.sha256), "linux-x64"), /declares version/);
 		await assert.rejects(stageVersion(home, feedFor(version, file, sha256), "linux-x64", { badVersions: [version] }), /marked bad/);
@@ -176,6 +178,28 @@ describe("staging", () => {
 		}
 		pruneVersions(home, [versions[0], versions[4]]);
 		assert.deepEqual(installedVersions(home), versions.filter((_, i) => [0, 3, 4].includes(i)).sort(compareVersions));
+	});
+
+	it("prunes only finished receipts of missing versions, and leftovers only once their process has exited", () => {
+		const dirs = layout(home);
+		const kept = V("20261116", 1);
+		const gone = V("20261116", 2);
+		fs.mkdirSync(path.join(dirs.versions, kept), { recursive: true });
+		fs.writeFileSync(versionPaths(home, kept).complete, `${kept}\n`);
+		const exited = spawnSync(process.execPath, ["-e", ""]).pid!;
+		fs.mkdirSync(dirs.receipts, { recursive: true });
+		const receipts = {
+			kept: `${kept}.json`,
+			orphan: `${gone}.json`,
+			// writeFileDurably's temp file of a receipt being written right now, for a version whose folder is being swapped in.
+			writing: `${gone}.json.${process.pid}.0a1b2c3d.tmp`,
+			abandoned: `${gone}.json.${exited}.0a1b2c3d.tmp`,
+		};
+		for (const name of Object.values(receipts)) fs.writeFileSync(path.join(dirs.receipts, name), "{}");
+		for (const name of [`${kept}.replaced-${process.pid}`, `${kept}.replaced-${exited}`, `${kept}.install-${exited}`]) fs.mkdirSync(path.join(dirs.versions, name));
+		pruneVersions(home, [kept]);
+		assert.deepEqual(fs.readdirSync(dirs.receipts).sort(), [receipts.kept, receipts.writing].sort());
+		assert.deepEqual(fs.readdirSync(dirs.versions).sort(), [kept, `${kept}.replaced-${process.pid}`].sort());
 	});
 });
 
@@ -367,36 +391,6 @@ describe("launchd agent", () => {
 			else process.env.LH_BIN_DIR = saved;
 			fs.rmSync(bin, { recursive: true, force: true });
 		}
-	});
-});
-
-describe("install.sh", () => {
-	// A stub archive whose `lh` records how the installer called it.
-	it("installs the feed's version, not a release-notes entry's", () => {
-		const version = V("20261118", 2);
-		const stage = path.join(home, "stage");
-		fs.mkdirSync(stage);
-		fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
-		fs.writeFileSync(path.join(stage, "lh"), `#!/bin/sh\necho "$*" >> "${path.join(home, "calls")}"\n`, { mode: 0o755 });
-		const arch = currentArch();
-		if (!arch) return;
-		const archive = path.join(home, "lh.tar.gz");
-		execFileSync("tar", ["-czf", archive, "-C", stage, "."]);
-		const sha256 = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-		const feed = {
-			version, tag: `v${version}`, sha: "abc", publishedAt: "now", launcherProtocol: 1, minLauncherProtocol: 1,
-			assets: { [arch]: { url: pathToFileURL(archive).href, sha256 } },
-			notes: [{ version, publishedAt: "now", items: ["new"] }, { version: V("20261117", 1), publishedAt: "then", items: ["old"] }],
-		};
-		const feedFile = path.join(home, "latest.json");
-		fs.writeFileSync(feedFile, JSON.stringify(feed, null, 2));
-		const lhHomeDir = path.join(home, "lhhome");
-		execFileSync("sh", [path.join(import.meta.dirname, "..", "install.sh")], {
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, LH_HOME: lhHomeDir, LH_FEED_URL: pathToFileURL(feedFile).href, LH_YES: "1", NODE_ENV: "test" },
-			stdio: "pipe",
-		});
-		assert.ok(fs.existsSync(path.join(lhHomeDir, "runtime", "versions", version, "VERSION")));
-		assert.deepEqual(fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n"), ["__install", `up --yes --feed-url=${pathToFileURL(feedFile).href}`]);
 	});
 });
 

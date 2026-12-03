@@ -11,6 +11,10 @@
  *   space for the snapshot), snapshots userdata, runs the trial, and
  *   commits when the trial says "prepared" (and /api/health answers) or
  *   rolls back when it exits, misbehaves or times out (30 min, like T3).
+ * - It switches only to a version with a verified update signature on record
+ *   (release.ts activationProblem, docs/invariants.md INV-UPDATE-1): every
+ *   request and a pending trial it resumes, unless `lh use --allow-unverified`
+ *   asked for it. The active version always starts.
  * - No rollback outside a trial. A crashing active server is restarted
  *   with backoff; exit 78 (data folder in use) waits instead.
  * - A deliberate stop writes .service-stopping first; a stop during a trial
@@ -22,7 +26,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { EXIT_DATA_DIR_IN_USE, EXIT_RELAUNCH, LAUNCHER_PROTOCOL, parseChildMessage, type ParentMessage } from "./protocol.ts";
-import { compareVersions, isExactVersion, writeFileDurably, type ServiceState, type UpdateRecord } from "./release.ts";
+import { compareVersions, isExactVersion, withVersionsLock, writeFileDurably, type ServiceState, type UpdateRecord } from "./release.ts";
 import { layout } from "./paths.ts";
 
 export const HANDOFF_DELAY_MS = 2_000;
@@ -54,6 +58,8 @@ export interface UpdateRequestMarker {
 	restoreBackup?: string;
 	/** `lh use` may pick a version previously marked bad. */
 	allowBad?: boolean;
+	/** `lh use --allow-unverified`: the target may lack a verified-signature record. */
+	allowUnverified?: boolean;
 	reason?: string;
 }
 
@@ -62,6 +68,8 @@ export interface SupervisorDeps {
 	readState(): ServiceState;
 	writeState(state: ServiceState): void;
 	isInstalled(version: string): boolean;
+	/** Why the launcher must not switch to `version` (a preview, no verified-signature record), or undefined. */
+	activationProblem(version: string): string | undefined;
 	spawnChild(version: string, role: ChildRole, trialUpdateId?: string): ChildHandle;
 	health(): Promise<{ ok: boolean; idle?: boolean; version?: string }>;
 	freeBytes(dir: string): number;
@@ -120,6 +128,11 @@ export class Supervisor {
 	async start(request?: UpdateRequestMarker): Promise<void> {
 		const pending = this.#state.update?.status === "pending" ? this.#state.update : undefined;
 		if (pending) {
+			const problem = pending.allowUnverified ? undefined : this.#deps.activationProblem(pending.targetVersion);
+			if (problem) {
+				this.#refusePending(pending, problem);
+				return;
+			}
 			this.#deps.log(`[launcher] Resuming the pending update to ${pending.targetVersion}.`);
 			await this.#resumeTrial(pending);
 			return;
@@ -193,11 +206,15 @@ export class Supervisor {
 
 	// -- request validation (before stopping anything) ------------------------
 
-	#validate(target: string, options: { requireNewer: boolean; allowBad: boolean }): string | undefined {
+	#validate(target: string, options: { requireNewer: boolean; allowBad: boolean; allowUnverified: boolean }): string | undefined {
 		if (this.#state.update?.status === "pending") return "Another server update is already pending.";
 		if (!isExactVersion(target)) return "The requested target is not an exact version.";
 		if (options.requireNewer && compareVersions(target, this.#state.activeVersion) <= 0) return "Updates must select a newer version.";
 		if (!this.#deps.isInstalled(target)) return `Version ${target} is missing or incompletely installed.`;
+		if (!options.allowUnverified) {
+			const problem = this.#deps.activationProblem(target);
+			if (problem) return problem;
+		}
 		if (!options.allowBad && this.#state.badVersions.includes(target)) return `Version ${target} failed to start earlier and is skipped.`;
 		return this.#deps.spaceForSnapshot();
 	}
@@ -211,15 +228,20 @@ export class Supervisor {
 			reject("Only the active server can request an update.");
 			return;
 		}
-		const problem = this.#validate(target, { requireNewer: true, allowBad: false });
-		if (problem) { reject(problem); return; }
 		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now() };
+		let problem: string | undefined;
 		try {
-			this.#save({ ...this.#state, update });
+			// Checked and recorded under the versions lock, so no folder is replaced in between.
+			problem = withVersionsLock(this.#deps.home, () => {
+				const problem = this.#validate(target, { requireNewer: true, allowBad: false, allowUnverified: false });
+				if (problem) return problem;
+				this.#save({ ...this.#state, update });
+				return undefined;
+			});
 		} catch (error) {
-			reject(error instanceof Error ? error.message : String(error));
-			return;
+			problem = error instanceof Error ? error.message : String(error);
 		}
+		if (problem) { reject(problem); return; }
 		child.send({ type: "update-accepted", updateId: update.id });
 		this.#deps.log(`[launcher] Update ${update.id}: ${update.fromVersion} -> ${target} accepted.`);
 		this.#setTimer(() => void this.#beginTrial(), HANDOFF_DELAY_MS);
@@ -231,14 +253,28 @@ export class Supervisor {
 			this.#startActive();
 			return;
 		}
-		const problem = this.#validate(target, { requireNewer: false, allowBad: request.allowBad === true });
+		const allowUnverified = request.allowUnverified === true;
+		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now(), ...(allowUnverified ? { allowUnverified: true } : {}) };
+		let problem: string | undefined;
+		try {
+			// Checked and recorded under the versions lock, so no folder is replaced in between.
+			problem = withVersionsLock(this.#deps.home, () => {
+				const problem = this.#validate(target, { requireNewer: false, allowBad: request.allowBad === true, allowUnverified });
+				if (problem) return problem;
+				if (allowUnverified && this.#deps.activationProblem(target)) {
+					this.#deps.log(`[launcher] Switching to ${target} without a verified update signature, as \`--allow-unverified\` asked.`);
+				}
+				this.#save({ ...this.#state, update });
+				return undefined;
+			});
+		} catch (error) {
+			problem = error instanceof Error ? error.message : String(error);
+		}
 		if (problem) {
 			this.#deps.log(`[launcher] Requested switch to ${target} refused: ${problem}`);
 			this.#startActive();
 			return;
 		}
-		const update: UpdateRecord = { id: randomUUID(), fromVersion: this.#state.activeVersion, targetVersion: target, status: "pending", at: this.#deps.now() };
-		this.#save({ ...this.#state, update });
 		update.backup = this.#deps.snapshot(`${update.fromVersion}-${update.id}`);
 		this.#save({ ...this.#state, update });
 		if (request.restoreBackup) {
@@ -260,6 +296,19 @@ export class Supervisor {
 		const withBackup: UpdateRecord = { ...update, backup };
 		this.#save({ ...this.#state, update: withBackup });
 		this.#startTrial(withBackup);
+	}
+
+	/** A pending trial whose target can't be verified now is not resumed: the snapshot (if the trial
+	 *  got as far as taking one) is restored and the active version starts. Not marked bad: staged
+	 *  again from a signed feed, it can be offered again. */
+	#refusePending(update: UpdateRecord, reason: string): void {
+		this.#deps.log(`[launcher] Not resuming the pending update to ${update.targetVersion}: ${reason}`);
+		if (update.backup && fs.existsSync(update.backup)) {
+			try { this.#deps.restore(update.backup); }
+			catch (error) { this.#deps.log(`[launcher] Restoring ${update.backup} failed: ${String(error)}`); }
+		}
+		this.#save({ ...this.#state, update: { ...update, status: "failed", reason, at: this.#deps.now() } });
+		this.#startActive();
 	}
 
 	async #resumeTrial(update: UpdateRecord): Promise<void> {

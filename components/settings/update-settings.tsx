@@ -67,7 +67,20 @@ export type UpdateState = {
 	/** Newest first: versions newer than the running one up to the offered one. */
 	releaseNotes?: ReleaseNoteGroup[];
 	omittedReleaseCount?: number;
+	/** Self-hosted only: the newest signed update feed is more than a week old, so updates may be blocked. */
+	feedWarning?: string | null;
+	/** Self-hosted: the last check's feed was refused, shown even beside a kept offer. */
+	feedRefusal?: string | null;
 };
+
+/** Self-hosted only: why the last check or download failed, a refused update's reason among
+ *  them ("Update refused (bad signature): ..."), shown in the row as well as the tooltip. */
+export function updateProblem(state: UpdateState | null): string | null {
+	if (!state) return null;
+	if (state.status === "error" || state.errorContext === "download") return state.message?.trim() || state.feedRefusal?.trim() || null;
+	// An offer or download kept on screen while the newest feed was refused.
+	return state.feedRefusal?.trim() || null;
+}
 
 /** T3's check result (main's lh:update:check): whether a check ran, and the state after it. */
 export type UpdateCheckResult = { checked: boolean; state?: UpdateState };
@@ -556,6 +569,8 @@ export function UpdateSettings({
 				hint={
 					<>
 						<span className="block" data-testid="update-description">{description}</span>
+						{!local && updateProblem(state) && <span role="alert" className="block break-words text-destructive" data-testid="update-problem">{updateProblem(state)}</span>}
+						{!local && state?.feedWarning && <span role="status" className="block break-words text-destructive" data-testid="update-feed-warning">{state.feedWarning}</span>}
 						{releaseNotes && <a href={releaseNotes} target="_blank" rel="noopener noreferrer" className="underline-offset-2 hover:text-foreground hover:underline" data-testid="release-notes">Release notes</a>}
 					</>
 				}

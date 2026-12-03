@@ -22,6 +22,12 @@
  * nightly replaces it; install() re-checks first, downloading a newer offer
  * itself. Applying = asking the launcher over IPC ("request-update"). The
  * launcher owns runtime/service-state.json; this module only reads it.
+ *
+ * Every feed it reads is signed (docs/decisions/0001-signed-self-host-updates.md):
+ * fetchLatest and fetchRelease refuse one without a trusted signature, with the
+ * reason as the state's message, and a version counts as on disk only with a
+ * verified-signature record. A feed signed more than a week ago sets
+ * feedWarning.
  */
 import { emit } from "../core/events.ts";
 import { shouldReportDownloadProgress as sharedShouldReportDownloadProgress } from "../../electron/update-machine.cjs";
@@ -31,7 +37,8 @@ import { listChats } from "./chats.ts";
 import { compactionInFlight } from "./compaction.ts";
 import { activityFeed } from "./observability.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
-import { ENV, parseParentMessage, type ChildMessage } from "../../selfhost/src/protocol.ts";
+import { ENV, FEED_SIGNATURES, parseParentMessage, type ChildMessage } from "../../selfhost/src/protocol.ts";
+import { isFeedRefusal, staleFeedWarning } from "../../selfhost/src/feed-signature.ts";
 import {
 	compareVersions,
 	currentArch,
@@ -39,10 +46,10 @@ import {
 	fetchLatest,
 	fetchRelease,
 	isExactVersion,
-	isInstalled,
+	isVerifiedInstall,
+	readProvenance,
 	readState,
 	stageVersion,
-	stagedAssetSha256,
 	type DownloadBytes,
 	type LatestFeed,
 	type ServiceState,
@@ -93,6 +100,11 @@ export interface SelfUpdateState {
 	/** Versions newer than the running one up to the offered one, newest first, at most 6. */
 	releaseNotes: ReleaseNoteGroup[];
 	omittedReleaseCount: number;
+	/** The newest signed feed is more than a week old: updates may be blocked (never a refusal). Null otherwise. */
+	feedWarning: string | null;
+	/** The last check's feed was refused ("Update refused (<reason>): ..."), shown even while an
+	 *  earlier offer or download stays on screen. Null once a check reads a feed that verifies. */
+	feedRefusal: string | null;
 }
 
 export const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -117,6 +129,8 @@ export interface SelfUpdaterDeps {
 	/** One exact version's own feed entry (selfhost/src/release.ts fetchRelease). */
 	fetchRelease(version: string, feedUrl: string): Promise<LatestFeed>;
 	stage(feed: LatestFeed, badVersions: readonly string[], onBytes?: DownloadBytes, onPhase?: StageOptions["onProgress"]): Promise<void>;
+	/** On disk with a verified-signature record (release.ts isVerifiedInstall): a copy staged
+	 *  before this install checked signatures doesn't count, and is staged again. */
 	isInstalled(version: string): boolean;
 	/** True when `version` is on disk from another archive than the one `feed` names (a
 	 *  republished build): that copy is stale, and staging replaces it. */
@@ -136,7 +150,7 @@ export interface SelfUpdaterDeps {
 
 export function createSelfUpdater(deps: SelfUpdaterDeps) {
 	let state: SelfUpdateState = {
-		status: deps.enabled ? "idle" : "disabled", version: null, revision: 0, instance: globalThis.crypto.randomUUID(), runningVersion: deps.currentVersion, committed: !deps.trialUpdateId, pinned: null, downloadPercent: null, preparing: false, message: null, availableVersion: null, errorContext: null, notice: null, releaseNotes: [], omittedReleaseCount: 0,
+		status: deps.enabled ? "idle" : "disabled", version: null, revision: 0, instance: globalThis.crypto.randomUUID(), runningVersion: deps.currentVersion, committed: !deps.trialUpdateId, pinned: null, downloadPercent: null, preparing: false, message: null, availableVersion: null, errorContext: null, notice: null, releaseNotes: [], omittedReleaseCount: 0, feedWarning: null, feedRefusal: null,
 	};
 	let checkTimer: unknown;
 	let firstCheckTimer: unknown;
@@ -152,9 +166,12 @@ export function createSelfUpdater(deps: SelfUpdaterDeps) {
 	 *  feed went below it since (withdrawn): Install's fallback when a newer one its own check
 	 *  found fails to stage. */
 	const staged = new Map<string, Pick<SelfUpdateState, "releaseNotes" | "omittedReleaseCount"> & { withdrawn: boolean }>();
-	/** Checks started, and the last one that read the feed: Install falls back only after its own. */
+	/** Checks started, and the last one that read the feed: Install falls back only after its own,
+	 *  and advances only after its own read a feed that verifies. */
 	let checkRuns = 0;
 	let lastReadRun = 0;
+	/** Why the last check couldn't read a feed that verifies. */
+	let lastCheckError: string | null = null;
 	/** A Download queued or running: a second click joins it. */
 	let downloading: Promise<void> | undefined;
 
@@ -211,6 +228,9 @@ export function createSelfUpdater(deps: SelfUpdaterDeps) {
 			const feed = await deps.fetchLatest(deps.feedUrl);
 			if (requested) return;
 			lastReadRun = run;
+			lastCheckError = null;
+			const feedWarning = staleFeedWarning(feed.signedAt, deps.now());
+			if (feedWarning !== state.feedWarning || state.feedRefusal !== null) set({ feedWarning, feedRefusal: null });
 			// A staged version the feed went below is withdrawn: never a fallback again, unless the
 			// feed names it again.
 			for (const [version, entry] of staged) {
@@ -253,8 +273,12 @@ export function createSelfUpdater(deps: SelfUpdaterDeps) {
 				set({ status: "available", version: feed.version, availableVersion: feed.version, message: null, errorContext: null, ...notes });
 			}
 		} catch (error) {
-			// A failed look for something newer keeps the offered or ready version.
-			if (!kept) set({ status: "error", message: error instanceof Error ? error.message : String(error) });
+			const message = error instanceof Error ? error.message : String(error);
+			lastCheckError = message;
+			// A failed look for something newer keeps the offered or ready version on screen; a
+			// refused feed still says why, beside it.
+			if (isFeedRefusal(error)) set({ feedRefusal: message });
+			if (!kept) set({ status: "error", message });
 		}
 	};
 
@@ -376,7 +400,14 @@ export function createSelfUpdater(deps: SelfUpdaterDeps) {
 			if (requested) return;
 			const before = checkRuns;
 			await check();
-			const offered = lastReadRun > before && state.status === "available" ? state.version : null;
+			if (requested) return;
+			// Only a feed this Install's own check read and verified moves it on: never an offer or
+			// download kept from before a check that failed or was refused.
+			if (lastReadRun <= before) {
+				if (state.status !== "error") set({ status: "error", message: lastCheckError ?? "Couldn't check for updates." });
+				return;
+			}
+			const offered = state.status === "available" ? state.version : null;
 			if (state.status === "available") await download();
 			if (requested) return;
 			if (state.status === "downloaded" && state.version) {
@@ -557,11 +588,11 @@ export function selfUpdater(): SelfUpdater {
 			// The server stages only what it offers, so an installed copy here is a stale one to replace.
 			await stageVersion(home, feed, arch, { badVersions, onBytes, onProgress: onPhase, replaceStale: true });
 		},
-		isInstalled: (version) => isInstalled(home, version),
+		isInstalled: (version) => isVerifiedInstall(home, version),
 		isStale: (feed) => {
 			const asset = arch ? feed.assets[arch] : undefined;
-			const recorded = stagedAssetSha256(home, feed.version);
-			return !!asset && recorded !== undefined && recorded !== asset.sha256 && isInstalled(home, feed.version);
+			const recorded = readProvenance(home, feed.version)?.sha256;
+			return !!asset && recorded !== undefined && recorded !== asset.sha256 && isVerifiedInstall(home, feed.version);
 		},
 		readState: () => {
 			try { return readState(home); } catch { return undefined; }
@@ -598,6 +629,7 @@ export function publicUpdateState(state: SelfUpdateState): SelfUpdateState {
 	return {
 		...state,
 		message: state.status === "error" || state.errorContext ? null : state.message,
+		feedRefusal: null,
 		pinned: state.pinned ? { ...state.pinned, error: state.pinned.error ? "The update failed." : null } : null,
 		notice: state.notice ? { ...state.notice, text: `Update to version ${state.notice.version} failed to start and was rolled back.` } : null,
 	};
@@ -605,7 +637,7 @@ export function publicUpdateState(state: SelfUpdateState): SelfUpdateState {
 
 /** GET /api/health: what the launcher's health check and `lh status` read.
  *  `details` (a signed-in or paired caller) includes update error text. */
-export function healthSnapshot({ details = false }: { details?: boolean } = {}): { ok: true; version: string; selfhost: boolean; idle: boolean; update: SelfUpdateState } {
+export function healthSnapshot({ details = false }: { details?: boolean } = {}): { ok: true; version: string; selfhost: boolean; idle: boolean; feedSignatures: number; update: SelfUpdateState } {
 	const updater = selfUpdater();
 	const update = updater.state();
 	return {
@@ -613,6 +645,8 @@ export function healthSnapshot({ details = false }: { details?: boolean } = {}):
 		version: process.env.LH_VERSION ?? "",
 		selfhost: selfhostEnabled(),
 		idle: healthIdle(appIsIdle(), updater.busy()),
+		// This server refuses updates without a trusted feed signature (docs/decisions/0001-signed-self-host-updates.md).
+		feedSignatures: FEED_SIGNATURES,
 		update: details ? update : publicUpdateState(update),
 	};
 }

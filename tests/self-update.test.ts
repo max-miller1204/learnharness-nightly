@@ -18,6 +18,8 @@ import type { ReleaseNoteGroup } from "../src/core/release-notes.ts";
 import { dataLockPath, tryAcquireDataLock } from "../src/server/data-lock.ts";
 import type { ChildMessage } from "../selfhost/src/protocol.ts";
 import { fetchRelease, parseFeed, readBody, releaseFeedUrl, type LatestFeed, type ServiceState } from "../selfhost/src/release.ts";
+import { nightlyFeed, signFeed, trusted } from "../selfhost/tests/signed-feeds.ts";
+import { FeedRefusal } from "../selfhost/src/feed-signature.ts";
 import { DATE_CASES, noteTimeShapes, OFFERED, OLDER as OLDER_NOTE } from "./release-date-cases.ts";
 
 const CURRENT = "0.6.1-nightly.20261116.1";
@@ -528,7 +530,7 @@ describe("self-hosted updater", () => {
 		assert.deepEqual([u.state().status, u.state().errorContext], ["error", null]);
 	});
 
-	it("install re-checks first and takes a newer build; a failed re-check installs the ready one", async () => {
+	it("install re-checks first and takes a newer build; a failed re-check installs nothing", async () => {
 		const f = fake();
 		const u = createSelfUpdater(f.deps);
 		await u.check();
@@ -544,7 +546,8 @@ describe("self-hosted updater", () => {
 		await v.download();
 		g.flags.fetchFails = true;
 		await v.install();
-		assert.deepEqual(g.sent, [{ type: "request-update", targetVersion: NEXT }]);
+		assert.deepEqual(g.sent, [], "Install needs a check that read a verified feed");
+		assert.equal(v.state().status, "error");
 
 		// `lh update --now` on a server that only offered it: the one click downloads and installs.
 		const h = fake();
@@ -880,6 +883,105 @@ describe("self-hosted updater", () => {
 		assert.equal(again.state().message, null, "nor its text (Settings shows it only while undismissed)");
 		assert.notEqual(again.state().instance, u.state().instance, "each server process has its own instance id");
 	});
+
+	it("a refused feed shows its reason, for the update panel and `lh update`", async () => {
+		const f = fake({ fetchLatest: async () => { throw new FeedRefusal("bad-signature", "the update feed's signature doesn't match its contents (key current 0123456789abcdef)."); } });
+		const u = createSelfUpdater(f.deps);
+		await u.check();
+		assert.equal(u.state().status, "error");
+		assert.match(u.state().message ?? "", /^Update refused \(bad signature\): /);
+		assert.deepEqual(f.flags.staged, []);
+		assert.deepEqual(f.sent, []);
+	});
+
+	it("a refused feed is shown even while an earlier offer stays on screen; a feed that verifies clears it", async () => {
+		let refuse = false;
+		const f = fake();
+		f.deps.fetchLatest = async () => {
+			f.flags.fetches++;
+			if (refuse) throw new FeedRefusal("unknown-key", "the update feed is signed by key 0123456789abcdef, which this install doesn't trust.");
+			return feed(f.flags.latest);
+		};
+		const u = createSelfUpdater(f.deps);
+		await u.check();
+		assert.equal(u.state().status, "available");
+		refuse = true;
+		await u.check();
+		assert.equal(u.state().status, "available", "the earlier offer stays");
+		assert.equal(u.state().version, NEXT);
+		assert.match(u.state().feedRefusal ?? "", /^Update refused \(unknown key\): /);
+		assert.equal(publicUpdateState(u.state()).feedRefusal, null, "not for callers that aren't signed in");
+		refuse = false;
+		await u.check();
+		assert.equal(u.state().feedRefusal, null);
+	});
+
+	it("Install never advances on a kept download or offer when its own check is refused or fails", async () => {
+		// A version downloaded earlier, then the feed is replaced with one that doesn't verify.
+		let refuse = false;
+		const f = fake();
+		f.deps.fetchLatest = async () => {
+			f.flags.fetches++;
+			if (refuse) throw new FeedRefusal("bad-signature", "the update feed's signature doesn't match its contents (key current 0123456789abcdef).");
+			return feed(f.flags.latest);
+		};
+		const u = createSelfUpdater(f.deps);
+		await u.check();
+		await u.download();
+		f.flags.installed = true;
+		assert.equal(u.state().status, "downloaded");
+		refuse = true;
+		await u.install();
+		assert.deepEqual(f.sent, [], "the launcher is never asked to switch");
+		assert.equal(u.state().status, "error");
+		assert.match(u.state().message ?? "", /^Update refused \(bad signature\)/);
+
+		// An offer kept from before, and the fresh check can't read the feed at all.
+		const g = fake();
+		const v = createSelfUpdater(g.deps);
+		await v.check();
+		assert.equal(v.state().status, "available");
+		g.flags.fetchFails = true;
+		await v.install();
+		assert.deepEqual(g.flags.staged, [], "the old offer is not downloaded");
+		assert.deepEqual(g.sent, []);
+		assert.equal(v.state().status, "error");
+		assert.equal(v.state().message, "offline");
+	});
+
+	it("a download refused for its hash keeps the offer, with the reason, and installs nothing", async () => {
+		const f = fake({ stage: async () => { throw new FeedRefusal("hash-mismatch", "the linux-x64 archive doesn't match the signed SHA-256."); } });
+		const u = createSelfUpdater(f.deps);
+		await u.check();
+		await u.download();
+		assert.equal(u.state().status, "available");
+		assert.equal(u.state().errorContext, "download");
+		assert.match(u.state().message ?? "", /^Update refused \(hash mismatch\)/);
+		await u.install();
+		assert.deepEqual(f.sent, [], "never asks the launcher to switch");
+	});
+
+	it("warns while the newest signed feed is more than a week old, without refusing it", async () => {
+		const f = fake();
+		const signedAt = new Date(f.flags.now - 8 * 24 * 60 * 60 * 1000).toISOString();
+		f.deps.fetchLatest = async () => { f.flags.fetches++; return { ...feed(f.flags.latest), signedAt }; };
+		const u = createSelfUpdater(f.deps);
+		await u.check();
+		assert.equal(u.state().status, "available", "age never refuses an update");
+		assert.match(u.state().feedWarning ?? "", /^The newest signed update feed is 8 days old/);
+		f.deps.fetchLatest = async () => ({ ...feed(f.flags.latest), signedAt: new Date(f.flags.now).toISOString() });
+		await u.check();
+		assert.equal(u.state().feedWarning, null, "a fresh feed clears it");
+	});
+
+	it("Update everything stages its version from the signed release feed when the copy on disk has no verified record", async () => {
+		const f = fake();
+		f.flags.installed = false;
+		const u = createSelfUpdater(f.deps);
+		assert.equal(await pin(u, NEXT), null);
+		assert.deepEqual(f.flags.pinned, [NEXT], "read its own signed feed");
+		assert.deepEqual(f.flags.staged, [NEXT]);
+	});
 });
 
 describe("one exact release's feed (Update everything)", () => {
@@ -890,18 +992,23 @@ describe("one exact release's feed (Update everything)", () => {
 		assert.throws(() => releaseFeedUrl("../../evil"), /not an exact version/);
 	});
 
-	it("must name the version it was asked for", async () => {
+	it("must be signed and name the version it was asked for", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-release-"));
 		try {
-			const write = (version: string, body: LatestFeed) => {
+			const write = (version: string, body: unknown, signed = true) => {
 				fs.mkdirSync(path.join(root, `v${version}`), { recursive: true });
-				fs.writeFileSync(path.join(root, `v${version}`, "latest.json"), JSON.stringify(body));
+				const { bytes, signature } = signFeed(body);
+				fs.writeFileSync(path.join(root, `v${version}`, "latest.json"), bytes);
+				if (signed) fs.writeFileSync(path.join(root, `v${version}`, "latest.json.sig"), signature);
 			};
-			write(NEXT, { ...feed(NEXT), sha: "abc" });
-			write(NEWER, feed(NEXT));
+			write(NEXT, nightlyFeed(NEXT, {}, { sha: "abc" }));
+			write(NEWER, nightlyFeed(NEXT, {}));
+			write(NEWEST, nightlyFeed(NEWEST, {}), false);
 			const pointer = `file://${root}/nightly/latest.json`;
-			assert.equal((await fetchRelease(NEXT, pointer)).sha, "abc");
-			await assert.rejects(fetchRelease(NEWER, pointer), /names/);
+			const options = { keys: trusted, retryDelayMs: 0 };
+			assert.equal((await fetchRelease(NEXT, pointer, options)).sha, "abc");
+			await assert.rejects(fetchRelease(NEWER, pointer, options), /names/);
+			await assert.rejects(fetchRelease(NEWEST, pointer, options), /^FeedRefusal: Update refused \(no signature\)/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
