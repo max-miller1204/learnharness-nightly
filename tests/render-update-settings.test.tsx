@@ -322,6 +322,12 @@ describe("General update rows", () => {
 		assert.match(q(download, "update-problem")?.textContent ?? "", /^Update refused \(hash mismatch\)/);
 		assert.equal(q(download, "update-feed-warning"), null);
 		await unmountAllRoots();
+		// The newest feed was refused while an earlier offer stays on screen: the refusal shows beside it.
+		globalThis.fetch = async () => Response.json(state({ status: "available", version: "0.3.8", availableVersion: "0.3.8", feedRefusal: refused, revision: 2 }));
+		const kept = await mount(<UpdateSettings {...props} />);
+		await tick();
+		assert.equal(q(kept, "update-problem")?.textContent, refused);
+		await unmountAllRoots();
 		globalThis.fetch = async () => Response.json(state({ status: "up-to-date", revision: 2 }));
 		const quiet = await mount(<UpdateSettings {...props} />);
 		await tick();

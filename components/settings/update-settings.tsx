@@ -69,13 +69,17 @@ export type UpdateState = {
 	omittedReleaseCount?: number;
 	/** Self-hosted only: the newest signed update feed is more than a week old, so updates may be blocked. */
 	feedWarning?: string | null;
+	/** Self-hosted: the last check's feed was refused, shown even beside a kept offer. */
+	feedRefusal?: string | null;
 };
 
 /** Self-hosted only: why the last check or download failed, a refused update's reason among
  *  them ("Update refused (bad signature): ..."), shown in the row as well as the tooltip. */
 export function updateProblem(state: UpdateState | null): string | null {
-	if (!state || !(state.status === "error" || state.errorContext === "download")) return null;
-	return state.message?.trim() || null;
+	if (!state) return null;
+	if (state.status === "error" || state.errorContext === "download") return state.message?.trim() || state.feedRefusal?.trim() || null;
+	// An offer or download kept on screen while the newest feed was refused.
+	return state.feedRefusal?.trim() || null;
 }
 
 /** T3's check result (main's lh:update:check): whether a check ran, and the state after it. */

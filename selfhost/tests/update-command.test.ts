@@ -162,6 +162,12 @@ describe("lh update", () => {
 		assert.deepEqual((await lh("update")).trimEnd().split("\n"), ["up-to-date", `Warning: ${warning}`]);
 	});
 
+	it("prints a refused feed even while the server keeps an earlier offer, and no hint to install it", async () => {
+		const refused = "Update refused (unknown key): latest.json.sig is signed by key 0123456789abcdef, which this install doesn't trust.";
+		answer = { status: "available", version: NEXT, message: null, feedRefusal: refused } as typeof answer;
+		assert.deepEqual((await lh("update")).trimEnd().split("\n"), [`available ${NEXT}`, refused]);
+	});
+
 	it("with the server not answering, an unsigned feed is refused with its reason", async () => {
 		healthy = false;
 		writeFeed(nightlyFeed(NEXT, {}), null);

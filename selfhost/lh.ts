@@ -560,11 +560,14 @@ async function updateCommand(flags: Flags): Promise<void> {
 		const response = await withCliSession(home, (authorization) => fetch(`http://127.0.0.1:${config.port}/api/updates/${route}`, { method: "POST", headers: { Authorization: authorization } }));
 		const parsed: unknown = await response.json().catch(() => null);
 		// Any body shape (none, null, an array): read only the fields that are there.
-		const body = (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as { status?: string; version?: string | null; message?: string | null; error?: unknown };
+		const body = (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as { status?: string; version?: string | null; message?: string | null; error?: unknown; feedRefusal?: unknown };
 		if (!response.ok) fail(`the server refused the update ${route} (HTTP ${response.status})${typeof body.error === "string" && body.error ? `: ${body.error}` : ""}`);
 		out(`${body.status ?? "unknown"}${body.version ? ` ${body.version}` : ""}${body.message ? `: ${body.message}` : ""}`);
+		// A refused feed beside an offer or download kept from before: the refusal, and no hint to go on with it.
+		const refused = typeof body.feedRefusal === "string" && body.feedRefusal && body.feedRefusal !== body.message ? body.feedRefusal : null;
+		if (refused) out(refused);
 		if (typeof feedWarning(parsed) === "string") out(`Warning: ${feedWarning(parsed)}`);
-		if (flags.now !== true) { const hint = updateCheckHint(body.status); if (hint) out(hint); }
+		if (flags.now !== true && !refused) { const hint = updateCheckHint(body.status); if (hint) out(hint); }
 		return;
 	}
 	if (flags.now !== true) {
