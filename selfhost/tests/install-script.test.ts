@@ -211,6 +211,24 @@ describe("install.sh", { skip: SKIP }, () => {
 	});
 
 	describe("checking signatures", () => {
+		/** A Homebrew prefix for install.sh to look in, holding `openssl` as opt/openssl@3/bin/openssl
+		 *  when given, so the machine's own Homebrew (a macOS runner has one) stays out of the test. */
+		function brewPrefix(openssl?: string): string {
+			const prefix = fs.mkdtempSync(path.join(home, "brew-"));
+			if (openssl) {
+				fs.mkdirSync(path.join(prefix, "opt", "openssl@3", "bin"), { recursive: true });
+				fs.symlinkSync(openssl, path.join(prefix, "opt", "openssl@3", "bin", "openssl"));
+			}
+			return prefix;
+		}
+
+		/** An OpenSSL 3 or newer on this machine (PATH's, or Homebrew's), if any. */
+		function openssl3(): string | undefined {
+			const onPath = spawnSync("sh", ["-c", "command -v openssl"], { encoding: "utf8" }).stdout.trim();
+			return [onPath, "/opt/homebrew/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"]
+				.find((tool) => tool && /^OpenSSL ([3-9]|\d{2,})\./.test(spawnSync(tool, ["version"], { encoding: "utf8" }).stdout ?? ""));
+		}
+
 		/** A bin folder with only the tools install.sh needs, plus `extra` scripts. */
 		function bin(extra: Record<string, string>, withNode: boolean): string {
 			const dir = fs.mkdtempSync(path.join(home, "bin-"));
@@ -225,21 +243,36 @@ describe("install.sh", { skip: SKIP }, () => {
 
 		it("doesn't trust a tool that accepts any signature, and checks with Node.js instead", () => {
 			const PATH = bin({ openssl: "exit 0" }, true);
+			const accepting = path.join(PATH, "openssl");
+			const env = { PATH, HOMEBREW_PREFIX: brewPrefix(accepting) };
 			publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive() }));
-			const good = install({ PATH });
+			const good = install(env);
 			assert.equal(good.status, 0, good.stderr);
-			assert.match(good.stdout, /checked with node\)/);
+			assert.match(good.stdout, /checked with node\)/, "neither PATH's openssl nor Homebrew's, both accepting anything");
 			const feed = nightlyFeed(VERSION, { [ARCH!]: stubArchive() });
 			publish(feed, signFeed(feed, testKeys.current).signature, Buffer.from(signFeed(feed).bytes.toString().replace("c0ffee", "decaf0")));
-			assert.match(install({ PATH }).stderr, /Update refused \(bad signature\)/);
+			assert.match(install(env).stderr, /Update refused \(bad signature\)/);
 		});
 
 		it("with neither OpenSSL 3 nor Node.js, says what to install and installs nothing", () => {
 			publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive() }));
-			const result = install({ PATH: bin({ openssl: "exit 1" }, false) });
-			assert.equal(result.status, 1);
+			const result = install({ PATH: bin({ openssl: "exit 1" }, false), HOMEBREW_PREFIX: brewPrefix() });
+			assert.equal(result.status, 1, result.stdout);
 			assert.match(result.stderr, /checking the update signature needs OpenSSL 3 or Node\.js, and neither works here: (install OpenSSL 3|run `brew install openssl@3`)/);
 			assert.equal(fs.existsSync(path.join(lhHome, "runtime")), false);
+		});
+
+		it("finds Homebrew's openssl@3 under HOMEBREW_PREFIX when PATH has no OpenSSL 3", (t) => {
+			const real = openssl3();
+			if (!real) return t.skip("no OpenSSL 3 or newer on this machine");
+			const PATH = bin({ openssl: "exit 1" }, false);
+			publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive() }));
+			const result = install({ PATH, HOMEBREW_PREFIX: brewPrefix(real) });
+			assert.equal(result.status, 0, result.stderr);
+			assert.match(result.stdout, /checked with openssl\)/);
+			const feed = nightlyFeed(VERSION, { [ARCH!]: stubArchive() });
+			publish(feed, signFeed(feed, testKeys.current).signature, Buffer.from(signFeed(feed).bytes.toString().replace("c0ffee", "decaf0")));
+			assert.match(install({ PATH, HOMEBREW_PREFIX: brewPrefix(real) }).stderr, /Update refused \(bad signature\)/);
 		});
 	});
 });
