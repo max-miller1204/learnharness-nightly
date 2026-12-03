@@ -10,8 +10,9 @@
 # (docs/decisions/0001-signed-self-host-updates.md). Running it again
 # installs the newest version and never touches your data.
 #
-# The signature check needs OpenSSL 3 (on macOS: `brew install openssl@3`) or
-# Node.js on PATH. Environment: LH_HOME (default ~/.learnharness),
+# The signature check needs OpenSSL 3 (on macOS: `brew install openssl@3`,
+# found under HOMEBREW_PREFIX, or /opt/homebrew and /usr/local when it is
+# unset) or Node.js on PATH. Environment: LH_HOME (default ~/.learnharness),
 # LH_FEED_URL (default: this fork's latest.json; its signature is read from
 # <LH_FEED_URL>.sig), LH_YES=1 (no questions), LH_UP_ARGS (extra flags for
 # `lh up`, e.g. "--no-tailscale --no-linger").
@@ -94,9 +95,22 @@ works() { # <kind> <tool path>
 }
 VERIFY_KIND=""
 VERIFY_TOOL=""
-for tool in "$(command -v openssl 2>/dev/null || true)" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+# The openssl on PATH, then Homebrew's openssl@3, which is keg-only (not on
+# PATH): under HOMEBREW_PREFIX (what `brew shellenv` sets), or under both
+# default prefixes when it is unset.
+openssl_candidates() {
+	command -v openssl 2>/dev/null || true
+	if [ -n "${HOMEBREW_PREFIX:-}" ]; then
+		printf '%s\n' "$HOMEBREW_PREFIX/opt/openssl@3/bin/openssl"
+	else
+		printf '%s\n' /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl
+	fi
+}
+while IFS= read -r tool; do
 	if [ -n "$tool" ] && [ -x "$tool" ] && works openssl "$tool"; then VERIFY_KIND=openssl; VERIFY_TOOL=$tool; break; fi
-done
+done <<CANDIDATES
+$(openssl_candidates)
+CANDIDATES
 if [ -z "$VERIFY_KIND" ]; then
 	tool=$(command -v node 2>/dev/null || true)
 	if [ -n "$tool" ] && works node "$tool"; then VERIFY_KIND=node; VERIFY_TOOL=$tool; fi
