@@ -6,7 +6,8 @@ import { compareVersions, installedVersions, isExactVersion } from "./release.ts
 
 export const KEEP_VERSIONS = 3;
 
-/** Remove installed versions beyond the newest `keep`, never touching `protect`. Also clears stale .tmp folders. */
+/** Remove installed versions beyond the newest `keep`, never touching `protect`. Also clears stale
+ *  .tmp and .install-<pid> folders, and receipts of versions no longer on disk. */
 export function pruneVersions(home: string, protect: readonly (string | undefined)[], keep: number = KEEP_VERSIONS): string[] {
 	const keepSet = new Set(protect.filter((v): v is string => typeof v === "string"));
 	const installed = installedVersions(home).sort(compareVersions);
@@ -14,13 +15,32 @@ export function pruneVersions(home: string, protect: readonly (string | undefine
 	const budget = Math.max(0, keep - keepSet.size);
 	const doomed = removable.slice(0, Math.max(0, removable.length - budget));
 	for (const version of doomed) fs.rmSync(versionDir(home, version), { recursive: true, force: true });
-	// Leftovers from an interrupted extraction.
+	// Leftovers from an interrupted extraction, or an installer run that stopped.
 	try {
 		for (const name of fs.readdirSync(layout(home).versions)) {
-			if (name.endsWith(".tmp") && isExactVersion(name.slice(0, -4))) {
+			const install = /^(.+)\.install-(\d+)$/.exec(name);
+			// An installer's copy only once that installer has exited.
+			const base = name.endsWith(".tmp") ? name.slice(0, -4) : install && !processAlive(Number(install[2])) ? install[1] : undefined;
+			if (base !== undefined && isExactVersion(base)) {
 				fs.rmSync(path.join(layout(home).versions, name), { recursive: true, force: true });
 			}
 		}
 	} catch { /* no versions dir yet */ }
+	// Receipts of versions no longer on disk.
+	try {
+		for (const name of fs.readdirSync(layout(home).receipts)) {
+			const version = name.endsWith(".json") ? name.slice(0, -5) : "";
+			if (!isExactVersion(version) || !fs.existsSync(versionDir(home, version))) fs.rmSync(path.join(layout(home).receipts, name), { force: true });
+		}
+	} catch { /* no receipts yet */ }
 	return doomed;
+}
+
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
 }

@@ -3,9 +3,11 @@
  * throwaway keys (selfhost/scripts/stamp-install.ts), it installs only a feed
  * whose Ed25519 signature verifies with them and an archive matching the
  * signed SHA-256, refuses everything else with its reason before unpacking
- * anything, and hands the launcher the feed, signature and archive so it
- * records that the version verified. Stub archives record how the installer
- * called their `lh`; one carries a real test-build launcher.
+ * anything. It unpacks beside versions/<v> and hands the unpacked launcher
+ * the feed, signature and archive: that launcher checks them again and only
+ * then swaps the copy in and writes the version's receipt. Test archives carry
+ * a real test-build launcher for `__install` and only record other commands
+ * (`up` would install a service).
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -41,13 +43,20 @@ afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
 const calls = () => (fs.existsSync(path.join(home, "calls")) ? fs.readFileSync(path.join(home, "calls"), "utf8").trim().split("\n") : []);
 const versionDir = (version = VERSION) => path.join(lhHome, "runtime", "versions", version);
 
-/** A stub version archive whose `lh` records its arguments; returns its URL and SHA-256. */
-function stubArchive(version = VERSION, extra: (stage: string) => void = () => {}): { url: string; sha256: string } {
+/** A version archive whose `lh` records its arguments and runs a test-build launcher (trusting
+ *  `keys`) for `__install`; returns its URL and SHA-256. */
+function stubArchive(version = VERSION, extra: (stage: string) => void = () => {}, keys = trustedTestKeys(testKeys)): { url: string; sha256: string } {
 	const stage = fs.mkdtempSync(path.join(home, "stage-"));
 	fs.writeFileSync(path.join(stage, "VERSION"), `${version}\n`);
-	fs.writeFileSync(path.join(stage, "lh"), `#!/bin/sh\necho "$*" >> "${path.join(home, "calls")}"\n`, { mode: 0o755 });
+	writeTestLauncher(path.join(stage, "selfhost"), keys);
+	fs.writeFileSync(path.join(stage, "lh"), [
+		"#!/bin/sh",
+		`echo "$*" >> "${path.join(home, "calls")}"`,
+		`case "$1" in __install) exec "${process.execPath}" --disable-warning=ExperimentalWarning "$(dirname "$0")/selfhost/lh.ts" "$@" ;; esac`,
+		"",
+	].join("\n"), { mode: 0o755 });
 	extra(stage);
-	const archive = path.join(home, `learnharness-${version}.tar.gz`);
+	const archive = path.join(home, `learnharness-${version}-${path.basename(stage)}.tar.gz`);
 	execFileSync("tar", ["-czf", archive, "-C", stage, "."]);
 	return { url: pathToFileURL(archive).href, sha256: createHash("sha256").update(fs.readFileSync(archive)).digest("hex") };
 }
@@ -66,21 +75,30 @@ function install(env: Record<string, string> = {}, script = installer) {
 	});
 }
 
-/** The installer's temporary folders under TMPDIR (mktemp -d names them tmp.*). */
-const leftovers = () => fs.readdirSync(home).filter((name) => name.startsWith("tmp."));
+/** The installer's temporary folders under TMPDIR (mktemp -d names them tmp.*), and unpacked copies beside versions/. */
+const leftovers = () => [
+	...fs.readdirSync(home).filter((name) => name.startsWith("tmp.")),
+	...(fs.existsSync(path.join(lhHome, "runtime", "versions")) ? fs.readdirSync(path.join(lhHome, "runtime", "versions")).filter((name) => name.includes(".install-")) : []),
+];
 
 describe("install.sh", { skip: SKIP }, () => {
-	it("installs the signed feed's version (not a release-notes entry's), and hands the launcher what it verified", () => {
+	it("installs the signed feed's version (not a release-notes entry's); the unpacked launcher verifies, swaps it in and writes its receipt", () => {
 		const notes = [{ version: VERSION, publishedAt: "now", items: ["new"] }, { version: "0.7.0-nightly.20261201.1", publishedAt: "then", items: ["old"] }];
-		publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive() }, { notes }));
+		const asset = stubArchive();
+		publish(nightlyFeed(VERSION, { [ARCH!]: asset }, { notes }));
 		const result = install();
 		assert.equal(result.status, 0, result.stderr);
 		assert.match(result.stdout, /The feed's signature verifies \(key current [0-9a-f]{16}, checked with (openssl|node)\)\./);
-		assert.ok(fs.existsSync(path.join(versionDir(), "VERSION")));
+		assert.match(result.stdout, new RegExp(`Installed LearnHarness ${VERSION.replaceAll(".", "\\.")}`));
 		const [installCall, upCall] = calls();
-		assert.match(installCall ?? "", /^__install --feed=\S+\/latest\.json --signature=\S+\/latest\.json\.sig --archive=\S+\/lh\.tar\.gz$/);
+		assert.match(installCall ?? "", /^__install --feed=\S+\/latest\.json --signature=\S+\/latest\.json\.sig --archive=\S+\/lh\.tar\.gz --staged=\S+\/versions\/\S+\.install-\d+$/);
 		assert.equal(upCall, `up --yes --feed-url=${pathToFileURL(feedFile).href}`);
-		assert.deepEqual(leftovers(), [], "the downloads are gone before `lh up` takes over");
+		assert.ok(fs.existsSync(path.join(versionDir(), "VERSION")));
+		assert.ok(fs.existsSync(path.join(versionDir(), ".install-complete")));
+		assert.equal(readProvenance(lhHome, VERSION)?.sha256, asset.sha256);
+		assert.equal(readProvenance(lhHome, VERSION)?.keyName, "current");
+		assert.equal(readState(lhHome)?.activeVersion, VERSION);
+		assert.deepEqual(leftovers(), [], "the downloads and the unpacked copy are gone before `lh up` takes over");
 	});
 
 	it("accepts the spare key", () => {
@@ -89,28 +107,6 @@ describe("install.sh", { skip: SKIP }, () => {
 		const result = install();
 		assert.equal(result.status, 0, result.stderr);
 		assert.match(result.stdout, /key spare/);
-	});
-
-	it("with a test-build launcher, records that the version verified", () => {
-		const keys = trustedTestKeys(testKeys);
-		const asset = stubArchive(VERSION, (stage) => {
-			writeTestLauncher(path.join(stage, "selfhost"), keys);
-			// The real launcher for __install; `up` (a service install) is only recorded.
-			fs.writeFileSync(path.join(stage, "lh"), [
-				"#!/bin/sh",
-				`case "$1" in __install) exec "${process.execPath}" --disable-warning=ExperimentalWarning "$(dirname "$0")/selfhost/lh.ts" "$@" ;; esac`,
-				`echo "$*" >> "${path.join(home, "calls")}"`,
-				"",
-			].join("\n"), { mode: 0o755 });
-		});
-		publish(nightlyFeed(VERSION, { [ARCH!]: asset }));
-		const result = install();
-		assert.equal(result.status, 0, result.stderr);
-		assert.match(result.stdout, new RegExp(`Installed LearnHarness ${VERSION.replaceAll(".", "\\.")}`));
-		assert.equal(readProvenance(lhHome, VERSION)?.sha256, asset.sha256);
-		assert.equal(readProvenance(lhHome, VERSION)?.keyName, "current");
-		assert.equal(readState(lhHome)?.activeVersion, VERSION);
-		assert.ok(fs.existsSync(path.join(versionDir(), ".install-complete")));
 	});
 
 	const refusals: [string, () => void, RegExp][] = [
@@ -149,10 +145,48 @@ describe("install.sh", { skip: SKIP }, () => {
 		assert.deepEqual(block.split("\n").map((line) => line.split(" ").slice(0, 2).join(" ")), ["c4a45f00459e06c6 current", "ddac3b035e931859 spare"]);
 	});
 
-	it("an archive can't bring its own verification record", () => {
-		publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive(VERSION, (stage) => fs.writeFileSync(path.join(stage, ".feed-verified"), "{}")) }));
+	it("an archive can't bring its own receipt", () => {
+		const forged = (stage: string) => {
+			fs.writeFileSync(path.join(stage, ".feed-verified"), JSON.stringify({ version: VERSION, sha256: "f".repeat(64) }));
+			fs.mkdirSync(path.join(stage, "runtime", "feed-receipts"), { recursive: true });
+			fs.writeFileSync(path.join(stage, "runtime", "feed-receipts", `${VERSION}.json`), "{}");
+		};
+		const asset = stubArchive(VERSION, forged);
+		publish(nightlyFeed(VERSION, { [ARCH!]: asset }));
 		assert.equal(install().status, 0);
-		assert.equal(fs.existsSync(path.join(versionDir(), ".feed-verified")), false);
+		assert.equal(readProvenance(lhHome, VERSION)?.sha256, asset.sha256, "the receipt is the launcher's, outside the version's folder");
+	});
+
+	it("when the unpacked launcher refuses, versions/<v> is left exactly as it was", () => {
+		fs.mkdirSync(versionDir(), { recursive: true });
+		fs.writeFileSync(path.join(versionDir(), "planted"), "the copy already here");
+		// A launcher that trusts other keys than this installer: its own check refuses the feed.
+		publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive(VERSION, () => {}, trustedTestKeys({ ...testKeys, current: testKeys.unknown, spare: testKeys.unknown })) }));
+		const result = install();
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /lh: not installing: Update refused \(unknown key\)/);
+		assert.match(result.stderr, /LearnHarness \S+ was not installed; nothing changed\./);
+		assert.equal(fs.readFileSync(path.join(versionDir(), "planted"), "utf8"), "the copy already here");
+		assert.equal(readProvenance(lhHome, VERSION), undefined);
+		assert.deepEqual(leftovers(), []);
+	});
+
+	it("never touches a version that is either end of a pending switch: re-running it mid-trial leaves the trial's copy running", () => {
+		const from = "0.7.0-nightly.20261201.1";
+		for (const update of [{ fromVersion: from, targetVersion: VERSION }, { fromVersion: VERSION, targetVersion: "0.7.0-nightly.20261203.1" }]) {
+			fs.rmSync(lhHome, { recursive: true, force: true });
+			fs.mkdirSync(versionDir(), { recursive: true });
+			fs.writeFileSync(path.join(versionDir(), ".install-complete"), `${VERSION}\n`);
+			fs.writeFileSync(path.join(versionDir(), "planted"), "the trial runs from here");
+			const active = update.targetVersion === VERSION ? from : update.targetVersion;
+			fs.writeFileSync(path.join(lhHome, "runtime", "service-state.json"), JSON.stringify({ protocol: 1, activeVersion: active, badVersions: [], update: { id: "u", ...update, status: "pending", at: 1 } }));
+			publish(nightlyFeed(VERSION, { [ARCH!]: stubArchive() }));
+			const result = install();
+			assert.equal(result.status, 1, JSON.stringify(update));
+			assert.match(result.stderr, /a switch between \S+ and \S+ is under way\. Run the installer again once `lh status` shows it finished\./);
+			assert.equal(fs.readFileSync(path.join(versionDir(), "planted"), "utf8"), "the trial runs from here");
+			assert.deepEqual(leftovers(), []);
+		}
 	});
 
 	it("replaces a copy unpacked without a verified signature, and leaves the running version alone", () => {
@@ -163,11 +197,9 @@ describe("install.sh", { skip: SKIP }, () => {
 		assert.equal(install().status, 0);
 		assert.equal(fs.existsSync(path.join(versionDir(), "planted")), false, "unpacked again from the verified archive");
 		assert.match(calls()[0] ?? "", /^__install --feed=/);
+		assert.ok(readProvenance(lhHome, VERSION));
 
-		// Now it's the running version: install.sh doesn't touch its folder or download anything.
-		fs.writeFileSync(path.join(versionDir(), ".install-complete"), `${VERSION}\n`);
-		fs.mkdirSync(path.join(lhHome, "runtime"), { recursive: true });
-		fs.writeFileSync(path.join(lhHome, "runtime", "service-state.json"), JSON.stringify({ protocol: 1, activeVersion: VERSION, badVersions: [] }));
+		// Now it's the running version (the first install made it active): install.sh doesn't touch its folder or download anything.
 		fs.writeFileSync(path.join(versionDir(), "planted"), "running");
 		fs.rmSync(path.join(home, "calls"));
 		publish(nightlyFeed(VERSION, { [ARCH!]: { url: pathToFileURL(path.join(home, "missing.tar.gz")).href, sha256: "1".repeat(64) } }));

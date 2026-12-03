@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { EXIT_DATA_DIR_IN_USE, EXIT_RELAUNCH, LAUNCHER_PROTOCOL, type ParentMessage } from "../src/protocol.ts";
 import { layout } from "../src/paths.ts";
-import type { ServiceState } from "../src/release.ts";
+import { readState, writeState, type ServiceState } from "../src/release.ts";
 import { HANDOFF_DELAY_MS, HEALTH_RETRY_MS, PREPARED_TIMEOUT_MS, Supervisor, type ChildHandle, type ChildRole, type SupervisorDeps } from "../src/supervisor.ts";
 
 const V1 = "0.6.1-nightly.20261116.1";
@@ -398,6 +398,23 @@ describe("launcher supervisor", () => {
 		await new Supervisor(h.deps).start();
 		assert.equal(h.last().role, "trial");
 		assert.equal(h.last().version, V2);
+	});
+
+	it("an --allow-unverified trial survives a launcher restart: service-state.json keeps the flag", async () => {
+		const onDisk = (h: Harness): SupervisorDeps => ({ ...h.deps, readState: () => readState(home)!, writeState: (next) => writeState(home, next) });
+		writeState(home, { ...base, activeVersion: V2, previousVersion: V1 });
+		const first = harness({ ...base, activeVersion: V2, previousVersion: V1 });
+		first.setUnverified([V1]);
+		await new Supervisor(onDisk(first)).start({ targetVersion: V1, allowBad: true, allowUnverified: true });
+		assert.equal(first.last().role, "trial");
+		assert.equal(readState(home)?.update?.allowUnverified, true, "written and read back");
+		// The service restarts mid-trial: a new launcher reads the pending update from disk.
+		const second = harness(readState(home)!);
+		second.setUnverified([V1]);
+		await new Supervisor(onDisk(second)).start();
+		assert.equal(second.last().role, "trial", "the approved trial resumes, not refused");
+		assert.equal(second.last().version, V1);
+		assert.equal(readState(home)?.update?.status, "pending");
 	});
 
 	it("lh use / rollback: refuses an unverified version unless --allow-unverified, which it records on the update", async () => {

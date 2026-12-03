@@ -25,7 +25,7 @@ import {
 	staleFeedWarning,
 	trustedFeedKeys,
 } from "../src/feed-signature.ts";
-import { layout, versionPaths } from "../src/paths.ts";
+import { layout, receiptPath, versionPaths } from "../src/paths.ts";
 import { FEED_SIGNATURES } from "../src/protocol.ts";
 import {
 	activationProblem,
@@ -36,7 +36,7 @@ import {
 	isVerifiedInstall,
 	parseFeed,
 	readProvenance,
-	recordInstallerProvenance,
+	installStagedVersion,
 	stageVersion,
 	stagedAssetSha256,
 	verifyFeedBytes,
@@ -276,29 +276,62 @@ describe("staging from signed feeds", () => {
 		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), `// ${version}\n`, "the verified archive replaced it");
 	});
 
-	it("an archive can't bring its own record", async () => {
+	it("an archive can't bring its own receipt: one it carries is just a file in the version's folder", async () => {
 		const version = V("20261201", 5);
 		const forged = JSON.stringify({ version, sha256: "f".repeat(64), keyId: "0".repeat(16), keyName: "current", signedAt: "x", feedSha256: "f".repeat(64), verifiedAt: 1 });
-		const { file } = buildArchive(home, version, { ".feed-verified": forged });
-		const plain = parseFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") } }));
+		const { file, sha256 } = buildArchive(home, version, { ".feed-verified": forged, "feed-receipts.json": forged });
+		const plain = parseFeed(nightlyFeed(version, { "linux-x64": { url: pathToFileURL(file).href, sha256 } }));
 		await stageVersion(home, plain, "linux-x64", { allowUnverified: true });
 		assert.equal(isInstalled(home, version), true, "lh preview stages an unsigned feed");
-		assert.equal(readProvenance(home, version), undefined, "with no record");
+		assert.equal(readProvenance(home, version), undefined, "with no receipt");
 		assert.ok(stagedAssetSha256(home, version));
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64", { replaceStale: true });
+		assert.equal(readProvenance(home, version)?.sha256, sha256, "a verified feed writes the receipt, outside the folder");
+		assert.ok(fs.existsSync(receiptPath(home, version)));
 	});
 
-	it("reads a missing, unreadable or partial record as unverified, never as an error", () => {
-		const version = V("20261201", 6);
+	it("a cache an older updater unpacked, with a forged record in the receipt's old place, is unverified and staged again before use", async () => {
+		const version = V("20261201", 9);
+		// What the old updater left: the attacker's archive, unpacked whole, record included.
 		stageUnverified(version);
-		const record = versionPaths(home, version).feedVerified;
+		const forged = { version, sha256: SHA, keyId: "0".repeat(16), keyName: "current", signedAt: "2026-12-01T00:00:00Z", feedSha256: SHA, verifiedAt: 1 };
+		fs.writeFileSync(path.join(versionPaths(home, version).dir, ".feed-verified"), JSON.stringify(forged));
+		fs.mkdirSync(path.join(versionPaths(home, version).dir, "runtime", "feed-receipts"), { recursive: true });
+		fs.writeFileSync(path.join(versionPaths(home, version).dir, "runtime", "feed-receipts", `${version}.json`), JSON.stringify(forged));
 		assert.equal(readProvenance(home, version), undefined);
-		for (const contents of ["", "{", "[]", "null", JSON.stringify({ version, sha256: "nope" }), JSON.stringify({ version: V("20261201", 7), sha256: SHA, keyId: "0".repeat(16), keyName: "current", signedAt: "t", feedSha256: SHA })]) {
-			fs.writeFileSync(record, contents);
+		assert.match(activationProblem(home, version) ?? "", /no record of a verified update signature/, "lh use, a pinned update and a pending trial all ask this");
+		assert.equal(isVerifiedInstall(home, version), false, "the server's updater doesn't count it as downloaded");
+		const { file, sha256 } = buildArchive(home, version);
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		assert.equal(fs.existsSync(path.join(versionPaths(home, version).dir, ".feed-verified")), false, "replaced by the verified archive");
+		assert.equal(activationProblem(home, version), undefined);
+	});
+
+	it("a receipt vouches only for the folder it was written for", async () => {
+		const version = V("20261201", 10);
+		const { file, sha256 } = buildArchive(home, version);
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		assert.ok(readProvenance(home, version));
+		// The folder is replaced later (an older updater after `lh use --allow-unverified`, by hand): the receipt stays behind.
+		fs.renameSync(versionPaths(home, version).dir, path.join(home, "moved"));
+		stageUnverified(version);
+		assert.equal(readProvenance(home, version), undefined);
+		assert.ok(activationProblem(home, version));
+	});
+
+	it("reads a missing, unreadable or partial receipt as unverified, never as an error", async () => {
+		const version = V("20261201", 6);
+		const { file, sha256 } = buildArchive(home, version);
+		await stageVersion(home, archiveFeed(version, file, sha256), "linux-x64");
+		const receipt = receiptPath(home, version);
+		const good = JSON.parse(fs.readFileSync(receipt, "utf8")) as Record<string, unknown>;
+		for (const contents of ["", "{", "[]", "null", JSON.stringify({ ...good, sha256: "nope" }), JSON.stringify({ ...good, version: V("20261201", 7) }), JSON.stringify({ ...good, folder: undefined }), JSON.stringify({ ...good, folder: { dev: "1", ino: "2" } })]) {
+			fs.writeFileSync(receipt, contents);
 			assert.equal(readProvenance(home, version), undefined, contents);
 			assert.match(activationProblem(home, version) ?? "", /^Update refused \(no signature\): version .* has no record of a verified update signature/);
 		}
-		fs.rmSync(record);
-		fs.mkdirSync(record);
+		fs.rmSync(receipt);
+		fs.mkdirSync(receipt);
 		assert.equal(readProvenance(home, version), undefined, "even a folder in its place");
 	});
 
@@ -310,17 +343,71 @@ describe("staging from signed feeds", () => {
 		assert.match(activationProblem(home, PREVIEW) ?? "", /^Update refused \(preview version\)/);
 	});
 
-	it("records what install.sh unpacked once the feed verifies and names this archive", () => {
+	it("never replaces the folder of either end of a pending switch", async () => {
+		const version = V("20261201", 11);
+		stageUnverified(version);
+		writeState(home, { protocol: 1, activeVersion: V("20261130", 1), badVersions: [], update: { id: "u", fromVersion: V("20261130", 1), targetVersion: version, status: "pending", at: 1 } });
+		const { file, sha256 } = buildArchive(home, version);
+		await assert.rejects(stageVersion(home, archiveFeed(version, file, sha256), "linux-x64"), /part of a switch under way/);
+		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), "// old\n", "the trial's copy is untouched");
+	});
+});
+
+describe("installing what install.sh unpacked", () => {
+	/** install.sh's unpacked copy, beside versions/. */
+	function unpack(version: string, file: string): string {
+		const staged = path.join(layout(home).versions, `${version}.install-123`);
+		fs.mkdirSync(staged, { recursive: true });
+		execFileSync("tar", ["-xzf", file, "-C", staged]);
+		return staged;
+	}
+
+	it("swaps the copy in and writes the receipt only once the feed and archive verify", () => {
 		const version = V("20261201", 8);
 		const { file, sha256 } = buildArchive(home, version);
 		stageUnverified(version);
 		const feed = archiveFeed(version, file, sha256);
 		const other = buildArchive(home, version, { "evil.js": "1" });
-		assert.throws(() => recordInstallerProvenance(home, feed, "linux-x64", fs.readFileSync(other.file)), /hash mismatch/);
-		assert.throws(() => recordInstallerProvenance(home, parseFeed(JSON.parse(feedBytes(nightlyFeed(version, {})).toString())), "linux-x64", fs.readFileSync(file)), /no signature/);
-		recordInstallerProvenance(home, feed, "linux-x64", fs.readFileSync(file));
+		const staged = unpack(version, file);
+		assert.throws(() => installStagedVersion(home, feed, "linux-x64", fs.readFileSync(other.file), staged), /hash mismatch/);
+		assert.throws(() => installStagedVersion(home, parseFeed(JSON.parse(feedBytes(nightlyFeed(version, {})).toString())), "linux-x64", fs.readFileSync(file), staged), /no signature/);
+		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), "// old\n", "a refusal leaves versions/<v> as it was");
+		assert.equal(readProvenance(home, version), undefined);
+		installStagedVersion(home, feed, "linux-x64", fs.readFileSync(file), staged);
 		assert.equal(readProvenance(home, version)?.sha256, sha256);
-		assert.ok(fs.existsSync(layout(home).versions));
+		assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), `// ${version}\n`);
+		assert.equal(fs.existsSync(staged), false, "renamed into place");
+	});
+
+	it("never touches the running version or either end of a pending switch", () => {
+		const version = V("20261201", 12);
+		const from = V("20261130", 1);
+		const { file, sha256 } = buildArchive(home, version);
+		const feed = archiveFeed(version, file, sha256);
+		stageUnverified(version);
+		for (const state of [
+			{ protocol: 1, activeVersion: version, badVersions: [] },
+			{ protocol: 1, activeVersion: from, badVersions: [], update: { id: "u", fromVersion: from, targetVersion: version, status: "pending" as const, at: 1 } },
+			{ protocol: 1, activeVersion: V("20261202", 1), badVersions: [], update: { id: "u", fromVersion: version, targetVersion: V("20261202", 1), status: "pending" as const, at: 1 } },
+		]) {
+			writeState(home, state);
+			const staged = unpack(version, file);
+			assert.throws(() => installStagedVersion(home, feed, "linux-x64", fs.readFileSync(file), staged), /running version|switch .* under way/);
+			assert.equal(fs.readFileSync(versionPaths(home, version).serverEntry, "utf8"), "// old\n");
+			fs.rmSync(staged, { recursive: true });
+		}
+		// Once the switch has ended, it installs.
+		writeState(home, { protocol: 1, activeVersion: from, badVersions: [], update: { id: "u", fromVersion: from, targetVersion: version, status: "rolled-back", at: 2 } });
+		installStagedVersion(home, feed, "linux-x64", fs.readFileSync(file), unpack(version, file));
+		assert.ok(readProvenance(home, version));
+	});
+
+	it("only takes a copy unpacked beside versions/", () => {
+		const version = V("20261201", 13);
+		const { file, sha256 } = buildArchive(home, version);
+		const elsewhere = fs.mkdtempSync(path.join(home, "elsewhere-"));
+		execFileSync("tar", ["-xzf", file, "-C", elsewhere]);
+		assert.throws(() => installStagedVersion(home, archiveFeed(version, file, sha256), "linux-x64", fs.readFileSync(file), elsewhere), /not an unpacked copy beside/);
 	});
 });
 

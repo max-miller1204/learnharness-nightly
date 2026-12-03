@@ -11,7 +11,7 @@ Decision: [0001. Signed self-host updates](decisions/0001-signed-self-host-updat
 Enforced by:
 
 - `selfhost/src/feed-signature.ts` and `verifyFeedBytes` in `selfhost/src/release.ts`: the signature, the trusted keys (`selfhost/src/trusted-keys.ts`), the track and the feed's shape.
-- `stageVersion` and `recordInstallerProvenance` in `selfhost/src/release.ts`: an archive is unpacked only when it matches the signed hash, and the version's `.feed-verified` record is written only then.
+- `stageVersion` and `installStagedVersion` in `selfhost/src/release.ts`: a version folder is put in place only from an archive that matches the signed hash, and its receipt (`runtime/feed-receipts/<v>.json`, outside anything an archive unpacks into, bound to that folder) is written only then. `readProvenance` reads a missing, unreadable or mismatched receipt as unverified.
 - `activationProblem` in `selfhost/src/release.ts`, checked by the launcher's supervisor (`selfhost/src/supervisor.ts`) before every switch, including a pending trial at service start, and by `lh use` and `lh rollback` (`selfhost/lh.ts`). Only `--allow-unverified`, typed by the person at the machine, gets past it.
 - `selfhost/install.sh`, stamped with the trusted keys by `selfhost/scripts/stamp-install.ts`.
 - The nightly's `sign` job in `.github/workflows/nightly.yml`, and `selfhost/scripts/feed-check.ts`, which never promotes an unsigned feed.

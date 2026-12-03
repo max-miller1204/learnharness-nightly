@@ -34,6 +34,9 @@ export function layout(home: string) {
 		restartPending: path.join(runtime, ".restart-pending"),
 		updateRequest: path.join(runtime, "update-request.json"),
 		versions: path.join(runtime, "versions"),
+		/** One verification receipt per version (release.ts readProvenance), outside versions/ so
+		 *  no archive, unpacked by any updater, can supply one. */
+		receipts: path.join(runtime, "feed-receipts"),
 		downloads: path.join(runtime, "downloads"),
 		userdata,
 		config: path.join(userdata, "config.json"),
@@ -53,6 +56,11 @@ export function versionDir(home: string, version: string): string {
 	return path.join(layout(home).versions, version);
 }
 
+/** The verification receipt of `version` (release.ts readProvenance). */
+export function receiptPath(home: string, version: string): string {
+	return path.join(layout(home).receipts, `${version}.json`);
+}
+
 export function versionPaths(home: string, version: string) {
 	const dir = versionDir(home, version);
 	return {
@@ -60,9 +68,6 @@ export function versionPaths(home: string, version: string) {
 		complete: path.join(dir, ".install-complete"),
 		/** The SHA-256 of the archive this version was staged from (versions staged before it was recorded have none). */
 		assetSha256: path.join(dir, ".asset-sha256"),
-		/** What vouched for this version: the signed feed it was staged from (release.ts readProvenance).
-		 *  Versions staged before this install checked signatures have none. */
-		feedVerified: path.join(dir, ".feed-verified"),
 		node: path.join(dir, "node", "bin", "node"),
 		serverDir: path.join(dir, "server"),
 		serverEntry: path.join(dir, "server", "server.js"),

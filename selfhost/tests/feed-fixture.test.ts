@@ -16,7 +16,7 @@ import { after, before, describe, it } from "node:test";
 import { isFeedRefusal, loadFeedKeys, type FeedKey } from "../src/feed-signature.ts";
 import { currentArch, fetchLatest, readProvenance, stageVersion, type LatestFeed } from "../src/release.ts";
 import { publish, resolveDownload, serve, writeKeys, type FixtureCase } from "../scripts/feed-fixture.ts";
-import { trustedTestKeys } from "../scripts/test-keys.ts";
+import { readTestKeys, trustedTestKeys, writeTestLauncher } from "../scripts/test-keys.ts";
 
 const ARCH = currentArch();
 const SKIP = ARCH ? false : "this platform has no self-hosted builds";
@@ -122,11 +122,18 @@ describe("feed fixture", { skip: SKIP }, () => {
 		});
 
 		it("the stamped install.sh installs from it", async () => {
-			// A stub archive in place of a test build: its `lh` records how it was called.
+			// In place of a test build: a test-key launcher for `__install`; other commands (`up`
+			// would install a service) are only recorded.
 			const archives = fs.mkdtempSync(path.join(dir, "archives-"));
 			const stage = fs.mkdtempSync(path.join(dir, "stage-"));
 			fs.writeFileSync(path.join(stage, "VERSION"), `${C}\n`);
-			fs.writeFileSync(path.join(stage, "lh"), `#!/bin/sh\necho "$*" >> "${path.join(dir, "calls")}"\n`, { mode: 0o755 });
+			writeTestLauncher(path.join(stage, "selfhost"), trustedTestKeys(readTestKeys(path.join(dir, "test-keys.json"))));
+			fs.writeFileSync(path.join(stage, "lh"), [
+				"#!/bin/sh",
+				`echo "$*" >> "${path.join(dir, "calls")}"`,
+				`case "$1" in __install) exec "${process.execPath}" --disable-warning=ExperimentalWarning "$(dirname "$0")/selfhost/lh.ts" "$@" ;; esac`,
+				"",
+			].join("\n"), { mode: 0o755 });
 			execFileSync("tar", ["-czf", path.join(archives, `learnharness-${C}-${ARCH}.tar.gz`), "-C", stage, "."]);
 			publish({ dir, version: C, case: "signed", pointer: true, archives, baseUrl: base });
 			const installer = path.join(dir, "install.sh");
@@ -142,6 +149,7 @@ describe("feed fixture", { skip: SKIP }, () => {
 			const archive = fs.readFileSync(path.join(dir, "releases", "download", `v${C}`, `learnharness-${C}-${ARCH}.tar.gz`));
 			assert.equal(createHash("sha256").update(archive).digest("hex"), JSON.parse(fs.readFileSync(path.join(dir, "releases", "download", "nightly", "latest.json"), "utf8")).assets[ARCH!].sha256);
 			assert.match(fs.readFileSync(path.join(dir, "calls"), "utf8"), /^__install --feed=/);
+			assert.equal(readProvenance(lhHome, C)?.keyName, "current", "installed, with its receipt");
 		});
 	});
 });

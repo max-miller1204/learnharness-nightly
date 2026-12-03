@@ -38,7 +38,7 @@ import {
 	isInstalled,
 	readProvenance,
 	readState,
-	recordInstallerProvenance,
+	installStagedVersion,
 	stageVersion,
 	verifyFeedBytes,
 	writeFileDurably,
@@ -74,7 +74,7 @@ function parseArgs(argv: string[]): Flags {
 			const [name, inline] = arg.slice(2).split("=", 2) as [string, string | undefined];
 			const next = argv[i + 1];
 			if (inline !== undefined) flags[name] = inline;
-			else if (next !== undefined && !next.startsWith("-") && ["port", "tailscale-port", "chrome-path", "expect-version", "feed-url", "label", "feed", "signature", "archive"].includes(name)) { flags[name] = next; i++; }
+			else if (next !== undefined && !next.startsWith("-") && ["port", "tailscale-port", "chrome-path", "expect-version", "feed-url", "label", "feed", "signature", "archive", "staged"].includes(name)) { flags[name] = next; i++; }
 			else flags[name] = true;
 		} else if (arg === "-f") flags.follow = true;
 		else if (arg === "-y") flags.yes = true;
@@ -399,25 +399,29 @@ async function selftestArchive(flags: Flags): Promise<void> {
 // install + user commands
 
 /**
- * Called by install.sh from the freshly extracted version folder. install.sh
- * has already checked the feed's signature and the archive's SHA-256; with
- * --feed, --signature and --archive this version checks them again with its
- * own trusted keys and records the provenance the launcher needs before it
- * switches to it (release.ts recordInstallerProvenance).
+ * Called by install.sh. With --staged it runs from the archive install.sh
+ * unpacked beside versions/ (`<v>.install-<pid>`), after install.sh checked the
+ * feed's signature and the archive's SHA-256: this version checks them again
+ * with its own trusted keys, and only then replaces versions/<v> with the
+ * unpacked copy and writes its receipt (release.ts installStagedVersion).
+ * Without flags it runs from an installed version folder (install.sh found
+ * that version already running) and only registers it.
  */
 async function installCommand(flags: Flags): Promise<void> {
 	const home = lhHome();
-	if (!isExactVersion(RUNNING_VERSION)) fail("__install must run from an installed version folder.");
-	const version = RUNNING_VERSION;
-	if (typeof flags.feed === "string" && typeof flags.signature === "string" && typeof flags.archive === "string") {
+	let version = RUNNING_VERSION;
+	if (typeof flags.staged === "string") {
+		if (typeof flags.feed !== "string" || typeof flags.signature !== "string" || typeof flags.archive !== "string") fail("--staged needs --feed, --signature and --archive.");
 		const arch = currentArch() ?? fail("this platform has no self-hosted builds");
 		try {
-			const feed = verifyFeedBytes(fs.readFileSync(flags.feed), fs.readFileSync(flags.signature, "utf8"));
-			if (feed.version !== version) throw new Error(`the feed names ${feed.version}, not ${version}.`);
-			recordInstallerProvenance(home, feed, arch, fs.readFileSync(flags.archive));
+			const feed = verifyFeedBytes(fs.readFileSync(flags.feed as string), fs.readFileSync(flags.signature as string, "utf8"));
+			installStagedVersion(home, feed, arch, fs.readFileSync(flags.archive as string), flags.staged);
+			version = feed.version;
 		} catch (error) {
-			fail(`not installing ${version}: ${error instanceof Error ? error.message : String(error)}`);
+			fail(`not installing: ${error instanceof Error ? error.message : String(error)}`);
 		}
+	} else if (!isExactVersion(RUNNING_VERSION)) {
+		fail("__install must run from an installed version folder, or with --staged.");
 	}
 	writeFileDurably(versionPaths(home, version).complete, `${version}\n`);
 	const state = readState(home);

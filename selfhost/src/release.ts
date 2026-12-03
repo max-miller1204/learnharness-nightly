@@ -25,7 +25,7 @@ import {
 	verifyFeedSignature,
 	type FeedKey,
 } from "./feed-signature.ts";
-import { layout, versionPaths } from "./paths.ts";
+import { layout, receiptPath, versionDir, versionPaths } from "./paths.ts";
 import { compareVersions, isExactVersion } from "./version-order.ts";
 
 export const STATE_PROTOCOL = 1;
@@ -408,6 +408,7 @@ export function parseState(value: unknown): ServiceState {
 			at: typeof u.at === "number" ? u.at : 0,
 			...(typeof u.reason === "string" ? { reason: u.reason } : {}),
 			...(typeof u.backup === "string" ? { backup: u.backup } : {}),
+			...(u.allowUnverified === true ? { allowUnverified: true } : {}),
 		};
 	}
 	return state;
@@ -441,11 +442,16 @@ export function isInstalled(home: string, version: string): boolean {
 }
 
 /**
- * A version staged from a verified feed records what vouched for it in
- * versions/<v>/.feed-verified. A version staged before this install checked
- * signatures has none, and reads as unverified (never an error): the launcher
- * won't switch to it without `--allow-unverified`, and staging it again from a
- * verified feed writes one.
+ * What vouched for a version: a receipt in runtime/feed-receipts/<v>.json,
+ * written only by staging code here, after the signed feed and the archive
+ * verify, and never inside versions/ (an archive unpacked by any updater,
+ * older ones included, can only write there). The receipt names the version
+ * folder it was written for by device, inode and birth time, so a folder replaced or
+ * created later (by an older updater, by hand) reads as unverified even when
+ * a receipt for its version exists. A missing, unreadable or mismatched
+ * receipt reads as unverified, never as an error: the launcher won't switch to
+ * that version without `--allow-unverified`, and staging it again from a
+ * verified feed writes a new receipt.
  */
 export interface ProvenanceRecord {
 	version: string;
@@ -459,18 +465,64 @@ export interface ProvenanceRecord {
 	verifiedAt: number;
 }
 
+interface Receipt extends ProvenanceRecord {
+	/** versions/<v> when the receipt was written: device, inode and birth time (ns; 0 where the
+	 *  filesystem keeps none), as decimal strings. An inode freed by a delete can be reused; the
+	 *  birth time tells the new folder apart. */
+	folder: { dev: string; ino: string; birth: string };
+}
+
+function folderIdentity(dir: string): Receipt["folder"] | undefined {
+	try {
+		const stat = fs.statSync(dir, { bigint: true });
+		return stat.isDirectory() ? { dev: String(stat.dev), ino: String(stat.ino), birth: String(stat.birthtimeNs) } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function readProvenance(home: string, version: string): ProvenanceRecord | undefined {
 	let value: unknown;
 	try {
-		value = JSON.parse(fs.readFileSync(versionPaths(home, version).feedVerified, "utf8"));
+		value = JSON.parse(fs.readFileSync(receiptPath(home, version), "utf8"));
 	} catch {
 		return undefined;
 	}
 	if (!isRecord(value)) return undefined;
-	const { sha256, keyId, keyName, signedAt, feedSha256, verifiedAt } = value;
+	const { sha256, keyId, keyName, signedAt, feedSha256, verifiedAt, folder } = value;
 	const hex = (v: unknown, length: number) => typeof v === "string" && new RegExp(`^[0-9a-f]{${length}}$`).test(v);
 	if (value.version !== version || !hex(sha256, 64) || !hex(keyId, 16) || !hex(feedSha256, 64) || typeof keyName !== "string" || typeof signedAt !== "string") return undefined;
+	const now = folderIdentity(versionDir(home, version));
+	if (!isRecord(folder) || !now || folder.dev !== now.dev || folder.ino !== now.ino || folder.birth !== now.birth) return undefined;
 	return { version, sha256: sha256 as string, keyId: keyId as string, keyName, signedAt, feedSha256: feedSha256 as string, verifiedAt: typeof verifiedAt === "number" ? verifiedAt : 0 };
+}
+
+/** Write the receipt for versions/<v> as it is now on disk. */
+function writeReceipt(home: string, record: ProvenanceRecord): void {
+	const folder = folderIdentity(versionDir(home, record.version));
+	if (!folder) throw new Error(`Version ${record.version} has no folder to vouch for.`);
+	const receipt: Receipt = { ...record, folder };
+	writeFileDurably(receiptPath(home, record.version), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+export function removeReceipt(home: string, version: string): void {
+	fs.rmSync(receiptPath(home, version), { force: true });
+}
+
+/** Versions whose folders must not be replaced: the active one, and both ends of a pending switch. */
+export function versionsInUse(state: ServiceState | undefined): Set<string> {
+	const inUse = new Set<string>();
+	if (!state) return inUse;
+	inUse.add(state.activeVersion);
+	if (state.update?.status === "pending") {
+		inUse.add(state.update.fromVersion);
+		inUse.add(state.update.targetVersion);
+	}
+	return inUse;
+}
+
+function readStateTolerantly(home: string): ServiceState | undefined {
+	try { return readState(home); } catch { return undefined; }
 }
 
 /** Installed, with a verified-signature record: what the launcher may switch to. */
@@ -538,13 +590,14 @@ export interface StageOptions {
 /**
  * Download the arch tarball, check its SHA-256 against the signed feed,
  * extract it into versions/<v>.tmp, check its VERSION file, rename it into
- * place and write .install-complete, recording the archive's SHA-256 and the
- * feed's provenance (.feed-verified). `feed` must come from verifyFeedBytes
- * (fetchLatest, fetchRelease) unless allowUnverified. Idempotent: an installed
- * version with a verified record returns at once, unless replaceStale finds it
- * staged from another archive. An installed copy without a record (staged
- * before this install checked signatures) is staged again from the verified
- * feed. The active version is never replaced.
+ * place, write the version's receipt (runtime/feed-receipts, readProvenance)
+ * and .install-complete, recording the archive's SHA-256. `feed` must come
+ * from verifyFeedBytes (fetchLatest, fetchRelease) unless allowUnverified,
+ * which writes no receipt. Idempotent: an installed version with a valid
+ * receipt returns at once, unless replaceStale finds it staged from another
+ * archive. An installed copy without one (staged before this install checked
+ * signatures, or by an older updater) is staged again from the verified feed.
+ * The active version is never replaced, and neither end of a pending switch.
  */
 export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, options: StageOptions = {}): Promise<string> {
 	const { version } = feed;
@@ -552,10 +605,9 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 	const provenance = provenanceOf.get(feed);
 	if (!provenance && !options.allowUnverified) throw new FeedRefusal("no-signature", `the feed naming ${version} was not verified against a trusted signature.`);
 	const asset = feed.assets[arch];
+	const state = readStateTolerantly(home);
 	if (isInstalled(home, version)) {
-		let active = false;
-		try { active = readState(home)?.activeVersion === version; } catch { active = false; }
-		if (active) return version;
+		if (state?.activeVersion === version) return version;
 		if (options.allowUnverified) {
 			const recorded = stagedAssetSha256(home, version);
 			const stale = options.replaceStale && !!asset && recorded !== undefined && recorded !== asset.sha256;
@@ -566,6 +618,9 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 		}
 	}
 	if (!asset) throw new Error(`Version ${version} has no ${arch} build.`);
+	if (fs.existsSync(versionDir(home, version)) && versionsInUse(state).has(version)) {
+		throw new Error(`Version ${version} is part of a switch under way, so its folder can't be replaced now.`);
+	}
 	const dirs = layout(home);
 	fs.mkdirSync(dirs.downloads, { recursive: true });
 	fs.mkdirSync(dirs.versions, { recursive: true });
@@ -591,14 +646,11 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 		const declared = fs.readFileSync(path.join(temp, "VERSION"), "utf8").trim();
 		if (declared !== version) throw new Error(`Archive declares version ${declared}, expected ${version}.`);
 		fs.writeFileSync(path.join(temp, path.basename(paths.assetSha256)), `${asset.sha256}\n`);
-		// An archive can't bring its own record: only a verified feed writes one.
-		fs.rmSync(path.join(temp, path.basename(paths.feedVerified)), { force: true });
-		if (provenance) {
-			const record: ProvenanceRecord = { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
-			fs.writeFileSync(path.join(temp, path.basename(paths.feedVerified)), `${JSON.stringify(record, null, 2)}\n`);
-		}
+		// The old receipt goes first: a crash past this point leaves the version unverified.
+		removeReceipt(home, version);
 		fs.rmSync(final, { recursive: true, force: true });
 		fs.renameSync(temp, final);
+		if (provenance) writeReceipt(home, { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() });
 		writeFileDurably(paths.complete, `${version}\n`);
 	} catch (error) {
 		fs.rmSync(temp, { recursive: true, force: true });
@@ -609,20 +661,39 @@ export async function stageVersion(home: string, feed: LatestFeed, arch: Arch, o
 	return version;
 }
 
-/** Record provenance for a version install.sh unpacked (`lh __install --feed ... --signature ... --archive ...`):
- *  the feed must verify, name this version, and name this archive's SHA-256 for `arch`. */
-export function recordInstallerProvenance(home: string, feed: LatestFeed, arch: Arch, archiveBytes: Uint8Array): ProvenanceRecord {
+/**
+ * Put in place a version install.sh unpacked into `staged` (a folder beside
+ * versions/<v>, from `lh __install --staged`), once the feed verifies, names
+ * this version, and names this archive's SHA-256 for `arch`. Only then is
+ * versions/<v> replaced, by a rename, and its receipt written. A version that
+ * is active, or either end of a pending switch, is never replaced. On a
+ * refusal, versions/<v> is untouched and `staged` is left for the caller to
+ * remove.
+ */
+export function installStagedVersion(home: string, feed: LatestFeed, arch: Arch, archiveBytes: Uint8Array, staged: string): ProvenanceRecord {
 	const provenance = provenanceOf.get(feed);
 	if (!provenance) throw new FeedRefusal("no-signature", `the feed naming ${feed.version} was not verified against a trusted signature.`);
+	const { version } = feed;
 	const asset = feed.assets[arch];
-	if (!asset) throw new Error(`Version ${feed.version} has no ${arch} build.`);
+	if (!asset) throw new Error(`Version ${version} has no ${arch} build.`);
 	const actual = sha256Hex(archiveBytes);
-	if (actual !== asset.sha256) throw new FeedRefusal("hash-mismatch", `the ${arch} archive for ${feed.version} doesn't match the signed SHA-256 (expected ${asset.sha256}, got ${actual}).`);
-	const paths = versionPaths(home, feed.version);
-	const declared = fs.readFileSync(paths.versionFile, "utf8").trim();
-	if (declared !== feed.version) throw new Error(`Version folder declares ${declared}, expected ${feed.version}.`);
-	const record: ProvenanceRecord = { version: feed.version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
-	fs.writeFileSync(paths.assetSha256, `${asset.sha256}\n`);
-	writeFileDurably(paths.feedVerified, `${JSON.stringify(record, null, 2)}\n`);
+	if (actual !== asset.sha256) throw new FeedRefusal("hash-mismatch", `the ${arch} archive for ${version} doesn't match the signed SHA-256 (expected ${asset.sha256}, got ${actual}).`);
+	const dirs = layout(home);
+	const source = path.resolve(staged);
+	if (path.dirname(source) !== path.resolve(dirs.versions) || path.basename(source) === version) throw new Error(`${staged} is not an unpacked copy beside ${dirs.versions}.`);
+	const declared = fs.readFileSync(path.join(source, "VERSION"), "utf8").trim();
+	if (declared !== version) throw new Error(`The unpacked archive declares ${declared}, expected ${version}.`);
+	const final = versionDir(home, version);
+	const state = readStateTolerantly(home);
+	if (state?.activeVersion === version) throw new Error(`${version} is the running version; its folder is left as it is.`);
+	if (fs.existsSync(final) && versionsInUse(state).has(version)) {
+		throw new Error(`a switch between ${state?.update?.fromVersion} and ${state?.update?.targetVersion} is under way. Run the installer again once \`lh status\` shows it finished.`);
+	}
+	fs.writeFileSync(path.join(source, path.basename(versionPaths(home, version).assetSha256)), `${asset.sha256}\n`);
+	removeReceipt(home, version);
+	fs.rmSync(final, { recursive: true, force: true });
+	fs.renameSync(source, final);
+	const record: ProvenanceRecord = { version, sha256: asset.sha256, keyId: provenance.keyId, keyName: provenance.keyName, signedAt: provenance.signedAt, feedSha256: provenance.feedSha256, verifiedAt: Date.now() };
+	writeReceipt(home, record);
 	return record;
 }

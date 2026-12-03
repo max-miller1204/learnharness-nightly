@@ -167,30 +167,26 @@ DEST="$LH_HOME/runtime/versions/$VERSION"
 ACTIVE=""
 STATE="$LH_HOME/runtime/service-state.json"
 [ -f "$STATE" ] && ACTIVE=$(tr -d '\n' < "$STATE" | sed -n 's/.*"activeVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-set --
+export LH_HOME
 if [ -f "$DEST/.install-complete" ] && [ "$VERSION" = "$ACTIVE" ]; then
+	# The running version: its folder is left as it is.
 	say "LearnHarness $VERSION is already installed."
-elif [ -f "$DEST/.install-complete" ] && [ -f "$DEST/.feed-verified" ] && grep -q "\"sha256\": \"$SHA\"" "$DEST/.feed-verified"; then
-	say "LearnHarness $VERSION is already downloaded and verified."
+	"$DEST/lh" __install
 else
-	# A copy unpacked without a verified signature is replaced, never reused.
 	say "Downloading LearnHarness $VERSION ($ARCH)"
 	fetch "$URL" "$TMP/lh.tar.gz" || die "could not download $URL"
 	printf '%s  %s\n' "$SHA" "$TMP/lh.tar.gz" | sha256check || refuse "hash mismatch" "the $ARCH archive for $VERSION doesn't match the signed SHA-256."
-	rm -rf "$DEST.tmp"
-	mkdir -p "$DEST.tmp"
-	tar -xzf "$TMP/lh.tar.gz" -C "$DEST.tmp" --no-same-owner
-	# Only the launcher writes this record, after it checks the feed itself.
-	rm -f "$DEST.tmp/.feed-verified"
-	[ "$(cat "$DEST.tmp/VERSION")" = "$VERSION" ] || die "archive version does not match $VERSION"
-	rm -rf "$DEST"
-	mv "$DEST.tmp" "$DEST"
-	set -- --feed="$TMP/latest.json" --signature="$TMP/latest.json.sig" --archive="$TMP/lh.tar.gz"
+	# Unpacked beside versions/<v>, which stays as it is until the unpacked launcher has
+	# checked the feed and archive itself. It then swaps the copy in and writes the
+	# version's receipt, unless that version is running or part of a switch under way.
+	STAGE="$DEST.install-$$"
+	trap 'rm -rf "$TMP" "$STAGE"' EXIT INT TERM
+	rm -rf "$STAGE"
+	mkdir -p "$STAGE"
+	tar -xzf "$TMP/lh.tar.gz" -C "$STAGE" --no-same-owner
+	[ "$(cat "$STAGE/VERSION")" = "$VERSION" ] || die "archive version does not match $VERSION"
+	"$STAGE/lh" __install --feed="$TMP/latest.json" --signature="$TMP/latest.json.sig" --archive="$TMP/lh.tar.gz" --staged="$STAGE" || die "LearnHarness $VERSION was not installed; nothing changed."
 fi
-
-export LH_HOME
-# The launcher checks the feed and archive again and records that they verified.
-"$DEST/lh" __install "$@"
 rm -rf "$TMP"
 trap - EXIT INT TERM
 # A custom feed (testing, mirrors) is remembered so in-app updates use it too.
