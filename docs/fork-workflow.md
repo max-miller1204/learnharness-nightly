@@ -162,4 +162,5 @@ gh api repos/max-miller1204/learnharness-nightly/automated-security-fixes   # {"
 | `.github/workflows/upstream-sync.yml`, `import-upstream-pr.yml`, `mirror-upstream-issues.yml` | Upstream feed, picked PR imports and picked issue mirrors (scripts in `selfhost/scripts/`) |
 | `.github/dependabot.yml`, `.github/workflows/dependabot-auto-merge.yml` | Dependency update PRs and their auto-merge |
 | `.github/actions/fork-bot-token/` | Mints the fork bot App token for workflows that push, open PRs or mirror issues |
+| `.github/CODEOWNERS` | Makes the owner the code owner of every file, so a `main` ruleset that requires code owner review requires the owner's approval |
 | [`fork-roadmap.md`](fork-roadmap.md) | Work considered and deliberately deferred |
