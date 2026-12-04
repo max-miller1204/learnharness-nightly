@@ -1,6 +1,6 @@
 # Dependency updates: weekly grouped minor/patch PRs, one PR per major, Pi and
-# typebox in their own group, security fixes right away (grouped). Minor/patch
-# PRs auto-merge on `Check` (.github/workflows/dependabot-auto-merge.yml);
+# typebox in their own group, security fixes right away (grouped). The fork bot
+# merges minor/patch PRs once `Check` passes (.github/workflows/dependabot-merge.yml);
 # majors and the Pi group wait for an agent. See docs/specs/dependency-updates.md.
 version: 2
 updates:

@@ -88,7 +88,7 @@ To create it (once, as the repository owner):
    gh secret set FORK_BOT_PRIVATE_KEY --env fork-bot -R max-miller1204/learnharness-nightly < path/to/key.pem
    ```
 
-**The key is main-only.** `fork-bot` is an environment whose deployment branch rule allows `main` only (Settings → Environments; design: [specs/simplify-upstream-intake.md](specs/simplify-upstream-intake.md)). The jobs that mint the token (upstream sync, import, issue mirror, Dependabot auto-merge) use it with `deployment: false`, so they leave no deployment records. Any other branch's workflows can't read the key, including upstream branches the bot pushes. So these workflows can't be test-run from a branch: dispatched from one, the job is refused the environment. Never store the App values as repository secrets again; every branch can read those.
+**The key is main-only.** `fork-bot` is an environment whose deployment branch rule allows `main` only (Settings → Environments; design: [specs/simplify-upstream-intake.md](specs/simplify-upstream-intake.md)). The jobs that mint the token (upstream sync, import, issue mirror, Dependabot merge) use it with `deployment: false`, so they leave no deployment records. Any other branch's workflows can't read the key, including upstream branches the bot pushes. So these workflows can't be test-run from a branch: dispatched from one, the job is refused the environment. Never store the App values as repository secrets again; every branch can read those.
 
 The workflows fail with a clear message when either secret is missing. To replace a lost or leaked key, generate a new one on the App's page, store it the same way and delete the old key there. A future workflow that needs more access gets it by adding the permission on the App's page and approving the change on the installation.
 
@@ -104,8 +104,8 @@ Security fixes don't wait for Monday. They arrive as one grouped PR per ecosyste
 
 | PR | How it merges |
 |---|---|
-| Minor/patch batch, or a security PR whose biggest change is minor or patch | Auto-merges (squash) when `Check` is green. `.github/workflows/dependabot-auto-merge.yml` (on `pull_request_target`, so it always runs `main`'s copy) queues it with the fork bot App token, so the merge runs CI and the nightly on `main`. |
-| A major, or a security PR that needs a major | Waits for an agent: one review round and a `verify-learnharness` run, then `gh pr merge <N> --auto --squash`. |
+| Minor/patch batch, or a security PR whose biggest change is minor or patch | The fork bot merges it (squash) once `Check` passes. `.github/workflows/dependabot-merge.yml` runs on `workflow_run` after CI, so it always runs `main`'s copy, and merges the exact commit `Check` passed on with the fork bot App token, so the merge runs CI and the nightly on `main`. The App is a bypass actor of the `main` ruleset, so no review is needed; GitHub auto-merge would wait for one, because it never uses a bypass. |
+| A major, or a security PR that needs a major | Waits for an agent: one review round and a `verify-learnharness` run, then `gh pr merge <N> --auto --squash`, which merges once the owner approves. |
 | `pi`, or any PR touching Pi or typebox | Arrives red by design. The SDK plugins' lockfiles pin Pi and typebox through their generated `.sdk/package.json`. An agent runs `npm install` at the root, then `npm run sdk && npm install` in each SDK plugin, adapts code to Pi's changes, pushes to the Dependabot branch, and then treats it like a major. |
 
 Dependabot reads the SDK plugins through their committed `.sdk/package.json` (only that file is committed; the rest of `.sdk/` stays generated). `Lint` fails when one is missing or differs from what `npm run sdk` writes.
@@ -135,15 +135,7 @@ gh api repos/max-miller1204/learnharness-nightly/automated-security-fixes   # {"
 - **Allow merge commits** (Settings → General → Pull Requests), since upstream-derived PRs must use them.
 - **Branch protection on `main`:** require the `Check` status check, nothing else.
 - **`OPENROUTER_API_KEY`** secret for PR-Agent. It's a repository secret, which any branch's workflow can read (an accepted risk: PR-Agent runs on `pull_request`, which can't use a `main`-only environment), so keep a spending cap on the key at OpenRouter. Optional: an `OPENROUTER_MODEL` variable to change its model.
-- **Allow `pull_request_target` for Dependabot auto-merge.** GitHub blocks that trigger on public repositories with no Actions event policy from 2026-12-02. One repository policy (Settings → Actions → Policies) allows it for `.github/workflows/dependabot-auto-merge.yml` only:
-
-  ```sh
-  gh api -X POST repos/max-miller1204/learnharness-nightly/actions/policies --input - <<'EOF'
-  {"name": "Allow pull_request_target for Dependabot auto-merge", "enforcement": "active",
-   "conditions": {"workflow_path": {"include": [".github/workflows/dependabot-auto-merge.yml"], "exclude": []}},
-   "rules": [{"type": "restrict_action_events", "parameters": {"allowed_events": ["pull_request_target"]}}]}
-  EOF
-  ```
+- **Rulesets on `main` and the bot branches.** The `main` ruleset requires a PR approved by the code owner (`.github/CODEOWNERS`), with the owner and the fork bot App as bypass actors. The Dependabot merge relies on the App's bypass. A second ruleset lets only the owner, the fork bot and Dependabot create, push or delete branches under `dependabot/`, `upstream-main` and `upstream-pr/<N>`.
 - Optional: `PAUSE_NIGHTLY=true` as a repository variable stops publishing nightlies.
 
 ## What lives where
@@ -160,7 +152,7 @@ gh api repos/max-miller1204/learnharness-nightly/automated-security-fixes   # {"
 | `.github/workflows/selfhost-bundle.yml` | The server archive build and gates, shared by the nightly and PR previews |
 | `.github/workflows/pr-preview.yml`, `pr-preview-publish.yml` | PR preview builds, their publishing and cleanup (`lh preview` in `selfhost/src/preview.ts`) |
 | `.github/workflows/upstream-sync.yml`, `import-upstream-pr.yml`, `mirror-upstream-issues.yml` | Upstream feed, picked PR imports and picked issue mirrors (scripts in `selfhost/scripts/`) |
-| `.github/dependabot.yml`, `.github/workflows/dependabot-auto-merge.yml` | Dependency update PRs and their auto-merge |
+| `.github/dependabot.yml`, `.github/workflows/dependabot-merge.yml`, `.github/scripts/dependabot-merge.cjs` | Dependency update PRs and the fork bot's merge of minor/patch ones |
 | `.github/actions/fork-bot-token/` | Mints the fork bot App token for workflows that push, open PRs or mirror issues |
 | `.github/CODEOWNERS` | Makes the owner the code owner of every file, so a `main` ruleset that requires code owner review requires the owner's approval |
 | [`fork-roadmap.md`](fork-roadmap.md) | Work considered and deliberately deferred |

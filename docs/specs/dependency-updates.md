@@ -12,7 +12,7 @@ Goal: keep the fork's dependencies current on its own (upstream is mostly inacti
 4. Security updates: right away, outside the weekly batch.
 5. Plugins: commit each SDK plugin's generated `.sdk/package.json`, plus a CI check that it matches the generator (see "Plugins").
 6. Pi and typebox get their own group, and an agent finishes those PRs (see "Pi").
-7. Minor/patch PRs (weekly batches and security PRs) auto-merge when `Check` is green, queued by a workflow using the fork bot App token.
+7. Minor/patch PRs (weekly batches and security PRs) merge when `Check` is green, merged by a workflow using the fork bot App token.
 8. Only majors (and the Pi group) wait for an agent: one review round plus a `prove-learnharness` run, then the agent queues `gh pr merge <N> --auto --squash`.
 9. The PR-Agent Docker image stays manual, with a note (Dependabot can't update `docker://` refs).
 10. The two security settings are turned on with `gh api` right after this PR merges, and read back to confirm.
@@ -82,25 +82,33 @@ Bot PRs get full CI and the required `Check` (CI uses no secrets, so Dependabot'
 
 | PR | Gate |
 |---|---|
-| Weekly minor/patch batch (npm or Actions) | Auto-merge (squash) when `Check` is green |
-| Security PR whose highest change is minor or patch | Auto-merge (squash) when `Check` is green |
-| Major (one each), or a security PR that needs a major | Agent: review round, `prove-learnharness`, then `gh pr merge <N> --auto --squash` |
+| Weekly minor/patch batch (npm or Actions) | The fork bot merges it (squash) when `Check` is green |
+| Security PR whose highest change is minor or patch | The fork bot merges it (squash) when `Check` is green |
+| Major (one each), or a security PR that needs a major | Agent: review round, `prove-learnharness`, then `gh pr merge <N> --auto --squash`, which merges once the owner approves |
 | `pi` group, or any PR that touches Pi or typebox | Agent finishes it (see "Pi"), then the same as a major |
 
-### `.github/workflows/dependabot-auto-merge.yml` (new)
+### `.github/workflows/dependabot-merge.yml`
 
-- Trigger: `pull_request_target` (`opened`, `reopened`, `synchronize`), so GitHub always runs `main`'s copy of the workflow. A Dependabot PR that bumps an action used in this file (`fetch-metadata`, `checkout`) can't run the new, unreviewed version in the job that gets the App key; it runs only after it merges. These runs read the normal Actions secrets, unlike Dependabot `pull_request` runs. The workflow never checks out or runs the PR's code.
-- Runs only when `github.repository` is this fork and both the PR author and `github.actor` are `dependabot[bot]`. A PR from anyone else, or a push by an agent or a person to a Dependabot branch, never runs it.
-- One run per PR at a time (`concurrency` keyed on the PR number, `cancel-in-progress`), so the newest event decides.
-- `permissions: contents: read, pull-requests: read`. Everything that writes uses the App token.
-- Steps:
-  1. `dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0`: `update-type` (the highest change in the PR) and `dependency-names`.
-  2. `actions/checkout@v7` of the **default branch** (not the PR), `persist-credentials: false`. The token step then runs `main`'s copy of `.github/actions/fork-bot-token`, not one a bot PR edited (Dependabot does bump the SHA inside it).
-  3. `./.github/actions/fork-bot-token` with `secrets.FORK_BOT_CLIENT_ID` and `secrets.FORK_BOT_PRIVATE_KEY` (the existing Actions secrets).
-  4. Eligible when `update-type` is `version-update:semver-minor` or `version-update:semver-patch` and no dependency name is `@earendil-works/*` or `typebox`. If eligible, `gh pr merge --auto --squash <url>`. If not, log why, and if auto-merge is on (a rebase made it ineligible) turn it off with `gh pr merge --disable-auto <url>`.
-- Why the App token: when GitHub's built-in token turns on auto-merge, the merge's push to `main` starts no workflows, so no CI on `main` and no nightly. With the App token, the merge runs CI and the nightly like any other.
-- The workflow isn't part of `Check`. If it fails, the PR just waits.
+Replaced `.github/workflows/dependabot-auto-merge.yml` on 2026-12-04 (see "History" below).
+
+- Trigger: `workflow_run` on CI (`completed`), so GitHub always runs `main`'s copy of the workflow and its script. It checks out `main` (sparse, `.github/` only, `persist-credentials: false`), never the PR, and runs no PR code. A Dependabot PR that bumps an action used here, or edits the `fork-bot-token` action, can't run the new version in the job that gets the App key; it runs only after it merges. `workflow_run` needs no Actions event policy.
+- The job runs only for CI runs from `.github/workflows/ci.yml` (`workflows: [CI]` matches by name), on a `pull_request` event, started by `dependabot[bot]` (its PR opening or its own push), on a `dependabot/` branch of this repository. A push by an agent or a person to a Dependabot branch starts a CI run with them as actor, so it never runs this job.
+- One run per branch at a time (`concurrency` keyed on the branch, no `cancel-in-progress`, so a merge is never cut off). Each run reads the PR fresh, and a run for a commit the PR has moved past does nothing.
+- The job uses the main-only `fork-bot` environment (`deployment: false`). The built-in token only reads (`actions`, `checks`, `contents`, `pull-requests`). Everything that writes uses the App token, minted only when there is something to write.
+- `.github/scripts/dependabot-merge.cjs` reads the CI run, the one open PR from its branch, the PR's commits and the latest `Check` check runs on the run's head commit, and decides:
+  - **Nothing**, unless the PR is Dependabot's, into the default branch, and still at the commit CI ran on (a newer push is left to its own CI run).
+  - **Eligible** when the PR has exactly one commit, by `dependabot[bot]`, with a verified signature, and every dependency in the commit's `updated-dependencies` block is a minor or patch update and none is `@earendil-works/*` or `typebox`. Update types follow `dependabot/fetch-metadata` v3.1.0: the block's `update-type`, else the versions from the `Bumps ... from A to B.` or ``Updates `name` from A to B`` lines. One difference: a dependency whose type can't be worked out makes the PR ineligible instead of being skipped. An unreadable block makes it ineligible too.
+  - **Merge** when it is eligible, the CI run succeeded, and every latest `Check` from GitHub Actions (app 15368) on that commit passed. Otherwise it waits for the next CI run (a re-run counts).
+  - **Hold** when it is ineligible and auto-merge is on (a rebase made it ineligible): turn auto-merge off.
+- Before writing, the script reads everything again. The merge is `PUT /pulls/<N>/merge` with `merge_method: squash` and `sha` set to the commit `Check` passed on, so GitHub refuses it if the PR moved on.
+- Why a direct merge: the `main` ruleset requires a PR approved by the code owner, and lists the fork bot App (and the owner) as bypass actors. GitHub auto-merge waits until every rule is met and never uses a bypass, so a queued auto-merge waits for a review forever. A direct merge by the App uses its bypass. The classic protection on `main` still requires `Check`, and the App does not bypass that.
+- Why the App token: a merge with GitHub's built-in token pushes to `main` without starting any workflow, so no CI on `main` and no nightly. With the App token, the merge runs CI and the nightly like any other.
+- The workflow isn't part of `Check`. If it fails, the PR just waits; re-running CI or the workflow tries again.
+
+### History
+
 - Changed after the review round: the spec first used `pull_request` with the App values copied into the Dependabot secrets store. The review showed that this runs a bot PR's bumped actions next to the App key, so it moved to `pull_request_target` (approved), and the Dependabot secrets step went away.
+- 2026-12-04: `dependabot-auto-merge.yml` (on `pull_request_target`, using `dependabot/fetch-metadata` and `gh pr merge --auto --squash`) stopped merging once the `main` ruleset went active, because auto-merge doesn't use the App's bypass (#463 sat blocked with `Check` green). It was replaced by `dependabot-merge.yml`, which merges directly after CI. `fetch-metadata` reads only `pull_request` events, so the script reads the same commit metadata itself.
 
 ## Upstream Sync PR and lockfile conflicts
 
@@ -118,7 +126,7 @@ Low risk, since upstream is mostly inactive. When the hourly Sync PR and a Depen
 
 ## Owner setup
 
-Nothing new for the owner: the auto-merge workflow uses the existing `FORK_BOT_CLIENT_ID` and `FORK_BOT_PRIVATE_KEY` Actions secrets.
+Nothing new for the owner: the merge workflow uses the existing `FORK_BOT_CLIENT_ID` and `FORK_BOT_PRIVATE_KEY` secrets of the `fork-bot` environment, and the fork bot App's bypass of the `main` ruleset.
 
 **Security settings** (decision 10), run by the agent right after merge:
 
