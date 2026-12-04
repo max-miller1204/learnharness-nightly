@@ -28,7 +28,9 @@
  * `pauseBeforeDoneMs` (hold the end of the stream). Rules are tried in order;
  * `times` limits how often a rule may fire in one session (requests that
  * share their first user message), so tests running side by side don't use
- * up each other's rules. In reply strings, `{{var:NAME}}`
+ * up each other's rules. A rule counts only once its scripted reply is sent:
+ * an injected failure, or a request that closes before its reply, frees it
+ * again for the retry. In reply strings, `{{var:NAME}}`
  * is a value the launcher passes (fixture paths), `{{lastText}}` the first 200
  * characters of the last message's text, and `{{attachmentRef}}` the first
  * `attachment:<id>` the app sent.
@@ -75,13 +77,26 @@ export async function startFakeModel(options: { scenario: string; log: string; v
 		return rule.times === undefined || (fired.get(firedKey(rule, body)) ?? 0) < rule.times;
 	};
 	const firedKey = (rule: Rule, body: Body) => `${textOf((body.messages ?? []).find((x) => x.role === "user")?.content)}\u0000${rule.id}`;
-	const pick = (body: Body): { id: string; reply: Reply } => {
+	// A times-limited rule is held as soon as it is picked, so a request that
+	// arrives while its reply is still pending doesn't get it too. `release`
+	// gives the hold back when the reply is never sent; it runs at most once.
+	const pick = (body: Body): { id: string; reply: Reply; release: () => void } => {
 		for (const rule of scenario.rules ?? []) {
 			if (!matches(rule, body)) continue;
-			fired.set(firedKey(rule, body), (fired.get(firedKey(rule, body)) ?? 0) + 1);
-			return { id: rule.id, reply: rule.reply };
+			if (rule.times === undefined) return { id: rule.id, reply: rule.reply, release: () => {} };
+			const key = firedKey(rule, body);
+			fired.set(key, (fired.get(key) ?? 0) + 1);
+			let held = true;
+			const release = () => {
+				if (!held) return;
+				held = false;
+				const left = (fired.get(key) ?? 1) - 1;
+				if (left > 0) fired.set(key, left);
+				else fired.delete(key);
+			};
+			return { id: rule.id, reply: rule.reply, release };
 		}
-		return { id: "fallback", reply: scenario.fallback ?? { text: "zz-e2e fallback reply." } };
+		return { id: "fallback", reply: scenario.fallback ?? { text: "zz-e2e fallback reply." }, release: () => {} };
 	};
 	const fill = (value: unknown, attachmentRef: string): unknown => {
 		if (typeof value === "string") return value.replace(/\{\{var:([A-Za-z0-9_]+)\}\}/g, (_, name: string) => vars[name] ?? "").replaceAll("{{attachmentRef}}", attachmentRef);
@@ -133,11 +148,17 @@ export async function startFakeModel(options: { scenario: string; log: string; v
 			requests++;
 			let body: Body = {};
 			try { body = JSON.parse(raw) as Body; } catch { /* logged as-is below */ }
-			const { id, reply } = pick(body);
+			const { id, reply, release } = pick(body);
 			const out = render(reply, body);
 			fs.appendFileSync(options.log, `${JSON.stringify({ n: requests, at: new Date().toISOString(), rule: id, fail: failMode, request: body, reply: out })}\n`);
-			if (failMode === "http500") return json(res, 500, { error: { message: "zz-e2e injected failure", type: "server_error" } });
-			if (failMode === "hang") return; // never answers; the app must time out or let the user stop
+			if (failMode === "http500") {
+				release();
+				return json(res, 500, { error: { message: "zz-e2e injected failure", type: "server_error" } });
+			}
+			if (failMode === "hang") {
+				release();
+				return; // never answers; the app must time out or let the user stop
+			}
 			const model = body.model ?? models[0] ?? "e2e-strong";
 			const done = out.text !== undefined ? "stop" : "tool_calls";
 			if (!body.stream) {
@@ -149,6 +170,7 @@ export async function startFakeModel(options: { scenario: string; log: string; v
 				const send = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 				send(chunk(model, { role: "assistant", content: "" }));
 				if (failMode === "broken-stream") {
+					release();
 					res.write("data: {not json\n\n");
 					res.destroy();
 					return;
@@ -175,7 +197,10 @@ export async function startFakeModel(options: { scenario: string; log: string; v
 			};
 			if (Number.isSafeInteger(reply.delayMs) && reply.delayMs! > 0) {
 				const delay = setTimeout(() => { if (!res.destroyed) stream(); }, reply.delayMs);
-				res.once("close", () => clearTimeout(delay));
+				res.once("close", () => {
+					clearTimeout(delay);
+					if (!res.headersSent) release();
+				});
 			} else stream();
 		});
 	});
