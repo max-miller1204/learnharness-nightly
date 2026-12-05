@@ -98,13 +98,88 @@ function parseUpdates(message) {
 	});
 }
 
-// Manifests and lockfiles whose Pi and typebox entries are compared. Any other
+// Manifests and lockfiles whose Pi and typebox records are compared. Any other
 // lockfile format is not read, so a change to one makes the PR wait.
 const MANIFEST = /(^|\/)package\.json$/;
 const LOCKFILE = /(^|\/)(package-lock|npm-shrinkwrap)\.json$/;
 const UNREAD_LOCKFILE = /(^|\/)(yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
-const DEP_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides"];
-const PI_PATH = /(^|\/)node_modules\/(@earendil-works\/[^/]+|typebox)$/;
+const WATCHED = (name) => MANIFEST.test(name) || LOCKFILE.test(name);
+
+// Text that names Pi or typebox: `earendil-works` anywhere (the npm scope, a
+// registry URL, a GitHub owner), or `typebox` as a whole package name outside
+// a scope: `typebox`, `npm:typebox@^1.3.0`, `node_modules/typebox`,
+// `https://registry.npmjs.org/typebox/-/typebox-1.3.27.tgz`. Not
+// `@sinclair/typebox` or `typebox-codegen`, which are other packages.
+const PI_TEXT = /earendil-works|(?<![\w.-])(?<!@[\w.-]+\/)typebox(?![\w.-])/i;
+function mentions(value) {
+	if (typeof value === "string") return PI_TEXT.test(value);
+	if (Array.isArray(value)) return value.some(mentions);
+	if (value && typeof value === "object") return Object.entries(value).some(([k, v]) => PI_TEXT.test(k) || mentions(v));
+	return false;
+}
+
+// Requirement maps: a record's entries here that name Pi or typebox (by key, or
+// by an `npm:` alias or URL in the value) are compared one by one, so a bump
+// of something else in the same record doesn't count.
+const MANIFEST_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "peerDependenciesMeta", "bundleDependencies", "bundledDependencies", "overrides", "resolutions"];
+const LOCK_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "peerDependenciesMeta", "bundleDependencies"];
+function requirements(record, fields, id, out) {
+	for (const field of fields) {
+		const map = record[field];
+		if (!map || typeof map !== "object") continue;
+		for (const [key, value] of Object.entries(map)) if (PI_TEXT.test(key) || mentions(value)) out[`${id} ${field}:${key}`] = value;
+	}
+}
+
+// A lockfile record that is itself Pi or typebox: by its install path or name,
+// its own `name` (an aliased install), or its version or resolved URL (an
+// `npm:` alias or a tarball). It is compared whole.
+const isPi = (key, record) => PI_TEXT.test(key) || ["name", "version", "resolved"].some((f) => typeof record[f] === "string" && PI_TEXT.test(record[f]));
+
+// The Pi and typebox records of a package.json or lockfile (lockfileVersion
+// 1, 2 or 3, at any depth), as one comparable object: {} when the file is
+// absent, null when it can't be read.
+function piEntries(filename, text) {
+	const doc = json(text);
+	if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return null;
+	const picked = {};
+	if (MANIFEST.test(filename)) {
+		if (PI_TEXT.test(String(doc.name ?? ""))) picked.self = doc;
+		requirements(doc, MANIFEST_FIELDS, "", picked);
+		if (doc.pnpm && typeof doc.pnpm === "object") requirements(doc.pnpm, ["overrides"], "pnpm", picked);
+		return picked;
+	}
+	// v2 and v3: a flat map from install path (any depth) to record.
+	if (doc.packages !== undefined) {
+		if (!doc.packages || typeof doc.packages !== "object" || Array.isArray(doc.packages)) return null;
+		for (const [key, record] of Object.entries(doc.packages)) {
+			const id = `packages:${key}`;
+			if (!record || typeof record !== "object") {
+				if (PI_TEXT.test(key)) picked[id] = record;
+			} else if (isPi(key, record)) picked[id] = record;
+			else requirements(record, LOCK_FIELDS, id, picked);
+		}
+	}
+	// v1 (and v2's copy of it): a tree of `dependencies`, each record with its
+	// `requires` and its own nested installs, which are records of their own.
+	const walk = (map, parent) => {
+		if (map === undefined) return true;
+		if (!map || typeof map !== "object" || Array.isArray(map)) return false;
+		for (const [name, record] of Object.entries(map)) {
+			const id = `${parent}/${name}`;
+			if (!record || typeof record !== "object") {
+				if (PI_TEXT.test(name)) picked[id] = record;
+				continue;
+			}
+			const { dependencies: nested, ...own } = record;
+			if (isPi(name, own)) picked[id] = own;
+			else requirements(own, ["requires"], id, picked);
+			if (!walk(nested, id)) return false;
+		}
+		return true;
+	};
+	return walk(doc.dependencies, "dependencies") ? picked : null;
+}
 
 function json(text) {
 	if (text == null) return {};
@@ -115,43 +190,41 @@ function json(text) {
 	}
 }
 
-// The Pi and typebox entries of a package.json or lockfile, as one comparable
-// object, or null when the file can't be read.
-function piEntries(filename, text) {
-	const doc = json(text);
-	if (doc === null || typeof doc !== "object") return null;
-	const picked = {};
-	if (MANIFEST.test(filename)) {
-		for (const field of DEP_FIELDS) {
-			for (const [name, value] of Object.entries(doc[field] ?? {})) {
-				if (NEEDS_AGENT(name)) picked[`${field}:${name}`] = value;
-			}
-		}
-	} else {
-		for (const [key, value] of Object.entries(doc.packages ?? {})) if (PI_PATH.test(key)) picked[`packages:${key}`] = value;
-		for (const [name, value] of Object.entries(doc.dependencies ?? {})) if (NEEDS_AGENT(name)) picked[`dependencies:${name}`] = value;
-	}
-	return picked;
-}
-
 const stable = (value) => JSON.stringify(value, (_, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
 
-// files: the PR's changed files, each { filename, previous_filename?, before,
-// after } with the text at the merge base and at the head (null when absent).
-// filesComplete: false when GitHub's file list was cut off.
+// files: the PR's changed files from the diff between the merge base and the
+// head, each { filename, previous_filename?, status, reads }. `reads` has one
+// { path, before, after, beforeExpected, afterExpected } per watched path among
+// filename and previous_filename: the text at the merge base and at the head
+// (null when absent), and whether the diff says the file exists there.
+// filesComplete: false when the file list may be cut off.
 // Returns why the files touch Pi or typebox (or can't be checked), or null.
 function piChange(files, filesComplete) {
 	if (!filesComplete) return "its file list is too long to check for Pi and typebox";
 	for (const file of files) {
-		for (const name of [file.filename, file.previous_filename].filter(Boolean)) {
+		const names = [file.filename, file.previous_filename].filter(Boolean);
+		for (const name of names) {
 			if (/(^|\/)(@earendil-works|typebox)(\/|$)/.test(name)) return `it changes ${name}`;
 			if (UNREAD_LOCKFILE.test(name)) return `it changes ${name}, a lockfile this check doesn't read`;
 		}
-		if (!MANIFEST.test(file.filename) && !LOCKFILE.test(file.filename)) continue;
-		const before = piEntries(file.filename, file.before);
-		const after = piEntries(file.filename, file.after);
-		if (before === null || after === null) return `${file.filename} can't be read to check for Pi and typebox`;
-		if (stable(before) !== stable(after)) return `it changes Pi or typebox entries in ${file.filename}`;
+		// A manifest or lockfile renamed or moved away changes what npm installs
+		// there in ways this check doesn't follow.
+		if (file.previous_filename && file.status !== "copied" && WATCHED(file.previous_filename)) {
+			return `it renames ${file.previous_filename} to ${file.filename}`;
+		}
+		const reads = file.reads ?? [];
+		for (const name of names.filter(WATCHED)) {
+			if (!reads.some((r) => r.path === name)) return `${name} wasn't read to check for Pi and typebox`;
+		}
+		for (const r of reads) {
+			if ((r.beforeExpected && r.before == null) || (r.afterExpected && r.after == null)) {
+				return `${r.path} is missing where the diff says it exists, so it can't be checked for Pi and typebox`;
+			}
+			const before = piEntries(r.path, r.before);
+			const after = piEntries(r.path, r.after);
+			if (before === null || after === null) return `${r.path} can't be read to check for Pi and typebox`;
+			if (stable(before) !== stable(after)) return `it changes Pi or typebox entries in ${r.path}`;
+		}
 	}
 	return null;
 }
@@ -254,28 +327,37 @@ async function read(repo, runId, token) {
 	if (input.prs.length !== 1) return input;
 	const [pr] = input.prs;
 	input.commits = await api(`/repos/${repo}/pulls/${pr.number}/commits?per_page=100`, { token });
-	// What the PR changes is the diff from the merge base, as a squash merge applies it.
-	const { merge_base_commit: base } = await api(`/repos/${repo}/compare/${pr.base.sha}...${pr.head.sha}`, { token });
-	const listed = [];
-	for (let page = 1; page <= 30; page++) {
-		const batch = await api(`/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`, { token });
-		listed.push(...batch);
-		if (batch.length < 100) break;
-	}
-	// The list stops at 3000 files; a list that doesn't match the PR's own count
-	// is treated as incomplete.
-	const { changed_files: changed } = await api(`/repos/${repo}/pulls/${pr.number}`, { token });
-	input.filesComplete = listed.length < 3000 && listed.length === changed;
+	// What the PR changes is the diff from the merge base to the head, as a
+	// squash merge applies it. The compare API's file list is pinned to those
+	// two SHAs (the PR's own file list follows the branch). It stops at 300
+	// files.
+	const compare = await api(`/repos/${repo}/compare/${pr.base.sha}...${pr.head.sha}`, { token });
+	const base = compare.merge_base_commit?.sha;
+	if (!base) throw new Error(`compare ${pr.base.sha}...${pr.head.sha} has no merge base`);
+	const listed = compare.files ?? [];
 	input.files = [];
 	for (const file of listed) {
-		const watched = MANIFEST.test(file.filename) || LOCKFILE.test(file.filename);
-		input.files.push({
-			filename: file.filename,
-			previous_filename: file.previous_filename,
-			before: watched && file.status !== "added" ? await raw(repo, file.previous_filename ?? file.filename, base.sha, token) : null,
-			after: watched && file.status !== "removed" ? await raw(repo, file.filename, pr.head.sha, token) : null,
-		});
+		const reads = [];
+		for (const filePath of [...new Set([file.filename, file.previous_filename].filter(Boolean))].filter(WATCHED)) {
+			const current = filePath === file.filename;
+			reads.push({
+				path: filePath,
+				before: await raw(repo, filePath, base, token),
+				after: await raw(repo, filePath, pr.head.sha, token),
+				// A renamed or copied file's old path existed at the base; its new
+				// path, like an added file's, did not.
+				beforeExpected: current ? !["added", "renamed", "copied"].includes(file.status) : true,
+				afterExpected: current ? file.status !== "removed" : file.status === "copied",
+			});
+		}
+		input.files.push({ filename: file.filename, previous_filename: file.previous_filename, status: file.status, reads });
 	}
+	// Read the PR again after the contents: if its head moved, decide() leaves
+	// it to the newer commit's run. The list is complete only when it is under
+	// the cap and matches the PR's own count of changed files.
+	const after = await api(`/repos/${repo}/pulls/${pr.number}`, { token });
+	input.prs = [after];
+	input.filesComplete = after.head?.sha === pr.head.sha && listed.length < 300 && listed.length === after.changed_files;
 	const checks = new URLSearchParams({ check_name: CHECK, filter: "latest", per_page: "100" });
 	input.checks = (await api(`/repos/${repo}/commits/${run.head_sha}/check-runs?${checks}`, { token })).check_runs;
 	return input;

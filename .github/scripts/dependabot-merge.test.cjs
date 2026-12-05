@@ -120,7 +120,15 @@ const LOCK_AFTER = lock({
 	"node_modules/terser": { version: "5.51.4" },
 	"node_modules/typebox": { version: "1.3.27" },
 });
-const lockfile = (before, after, filename = "apps/mobile/package-lock.json") => ({ filename, before, after });
+// A changed file as read() builds it: its text at the merge base and the head.
+const changed = (filename, before, after, extra = {}) => ({
+	filename,
+	status: "modified",
+	reads: [{ path: filename, before, after, beforeExpected: true, afterExpected: true }],
+	...extra,
+});
+const lockfile = (before, after, filename = "apps/mobile/package-lock.json") => changed(filename, before, after);
+const other = (filename) => ({ filename, status: "modified", reads: [] });
 
 // A finished CI run on a Dependabot PR, as the API returns it.
 const SHA = "54a73e1e77c2d7288dfbfb15b21c105a4f0da770";
@@ -277,7 +285,7 @@ test("the commit read must be the commit CI ran on and the PR's head", () => {
 
 test("a lockfile change that leaves Pi and typebox alone is fine, even with other nested changes", () => {
 	assert.equal(piChange([lockfile(LOCK_BEFORE, LOCK_AFTER)], true), null);
-	assert.equal(piChange([{ filename: "README.md", before: null, after: null }], true), null);
+	assert.equal(piChange([other("README.md")], true), null);
 });
 
 test("any changed Pi or typebox entry, at any depth or in any manifest, makes the PR wait", () => {
@@ -286,7 +294,7 @@ test("any changed Pi or typebox entry, at any depth or in any manifest, makes th
 	const pi = (v) => lock({ "node_modules/@earendil-works/pi-ai": { version: v } });
 	assert.match(piChange([lockfile(pi("1.4.0"), pi("1.4.1"), "package-lock.json")], true), /Pi or typebox entries in package-lock.json/);
 	const manifest = (v) => JSON.stringify({ peerDependencies: { "@earendil-works/pi-agent-core": v } });
-	assert.match(piChange([{ filename: "plugins/x/.sdk/package.json", before: manifest("1.4.0"), after: manifest("1.5.2") }], true), /plugins\/x\/.sdk\/package.json/);
+	assert.match(piChange([changed("plugins/x/.sdk/package.json", manifest("1.4.0"), manifest("1.5.2"))], true), /plugins\/x\/.sdk\/package.json/);
 	const d = decide(input({ files: [lockfile(lock({}), nested)] }));
 	assert.equal(d.action, "none");
 	assert.match(d.reason, /waits for an agent: it changes Pi or typebox/);
@@ -294,8 +302,90 @@ test("any changed Pi or typebox entry, at any depth or in any manifest, makes th
 
 test("files the check can't read, or a cut-off file list, make the PR wait", () => {
 	assert.match(piChange([lockfile("{not json", LOCK_AFTER)], true), /can't be read/);
-	assert.match(piChange([{ filename: "yarn.lock", before: null, after: null }], true), /doesn't read/);
-	assert.match(piChange([{ filename: "node_modules/typebox/index.js", before: null, after: null }], true), /changes node_modules\/typebox/);
+	assert.match(piChange([other("yarn.lock")], true), /doesn't read/);
+	assert.match(piChange([other("node_modules/typebox/index.js")], true), /changes node_modules\/typebox/);
 	assert.match(piChange([], false), /too long/);
 	assert.equal(decide(input({ filesComplete: false })).action, "none");
+});
+
+const v3 = (packages) => lock(packages);
+const v1 = (dependencies) => JSON.stringify({ name: "x", lockfileVersion: 1, requires: true, dependencies });
+const pkg = (fields) => JSON.stringify({ name: "x", version: "1.0.0", ...fields });
+const holds = (before, after, filename = "package-lock.json") => piChange([changed(filename, before, after)], true);
+
+test("a parent's changed typebox or Pi requirement makes the PR wait", () => {
+	const parent = (range) => v3({ "node_modules/foo": { version: "2.0.0", dependencies: { typebox: range } } });
+	assert.match(holds(parent("^1.3.0"), parent("^1.4.0")), /Pi or typebox entries in package-lock.json/);
+	const peer = (range) => v3({ "node_modules/foo/node_modules/bar": { version: "1.0.0", peerDependencies: { "@earendil-works/pi-ai": range } } });
+	assert.match(holds(peer("^1.4.0"), peer("^1.5.0")), /Pi or typebox/);
+	// The root record lists typebox too; bumping something else in it is fine.
+	const root = (zod) => v3({ "": { dependencies: { typebox: "^1.3.27", zod } }, "node_modules/zod": { version: zod.slice(1) } });
+	assert.equal(holds(root("^4.4.3"), root("^4.6.7")), null);
+});
+
+test("aliased installs of typebox or Pi are found by name, version alias and tarball", () => {
+	const aliased = (version) => v3({ "node_modules/tb": { name: "typebox", version, resolved: `https://registry.npmjs.org/typebox/-/typebox-${version}.tgz` } });
+	assert.match(holds(aliased("1.3.27"), aliased("1.3.28")), /Pi or typebox/);
+	const byTarball = (version) => v3({ "node_modules/tb": { version, resolved: `https://registry.npmjs.org/typebox/-/typebox-${version}.tgz` } });
+	assert.match(holds(byTarball("1.3.27"), byTarball("1.3.28")), /Pi or typebox/);
+	const alias = (spec) => v3({ "": { dependencies: { pi: spec } } });
+	assert.match(holds(alias("npm:@earendil-works/pi-ai@1.4.0"), alias("npm:@earendil-works/pi-ai@1.5.0")), /Pi or typebox/);
+	assert.match(holds(alias("npm:typebox@^1.3.0"), alias("npm:typebox@^1.4.0")), /Pi or typebox/);
+	// Adding a requirement on typebox where there was none.
+	assert.match(holds(v3({ "node_modules/foo": { version: "1.0.0" } }), v3({ "node_modules/foo": { version: "1.0.0", dependencies: { typebox: "^1.3.0" } } })), /Pi or typebox/);
+});
+
+test("version 1 lockfiles are read at any depth, with requires and aliases", () => {
+	const nested = (version) => v1({ a: { version: "1.0.0", requires: { typebox: "^1.3.0" }, dependencies: { typebox: { version } } } });
+	assert.match(holds(nested("1.3.27"), nested("1.3.28")), /Pi or typebox/);
+	const requires = (range) => v1({ a: { version: "1.0.0", requires: { "@earendil-works/pi-ai": range } } });
+	assert.match(holds(requires("^1.4.0"), requires("^1.5.0")), /Pi or typebox/);
+	const alias = (version) => v1({ tb: { version } });
+	assert.match(holds(alias("npm:typebox@1.3.27"), alias("npm:typebox@1.3.28")), /Pi or typebox/);
+	// A bump elsewhere in the same tree is fine.
+	const other = (version) => v1({ a: { version: "1.0.0", requires: { typebox: "^1.3.0", left: "^1.0.0" }, dependencies: { typebox: { version: "1.3.27" }, left: { version } } } });
+	assert.equal(holds(other("1.0.0"), other("1.0.1")), null);
+	assert.match(holds(v1({ a: "not a record" }), v1({ a: 5, typebox: 1 })), /Pi or typebox/);
+	assert.match(holds(v1([]), v1({})), /can't be read/);
+	assert.match(holds(lock([]), lock({})), /can't be read/);
+});
+
+test("other packages with typebox in the name are not typebox", () => {
+	const sinclair = (version) => v3({ "node_modules/@sinclair/typebox": { version, resolved: `https://registry.npmjs.org/@sinclair/typebox/-/typebox-${version}.tgz` } });
+	assert.equal(holds(sinclair("0.34.41"), sinclair("0.34.48")), null);
+	const codegen = (version) => v3({ "node_modules/typebox-codegen": { version } });
+	assert.equal(holds(codegen("1.0.0"), codegen("1.0.1")), null);
+});
+
+test("package.json requirement maps are compared entry by entry, aliases and overrides included", () => {
+	const alias = (spec) => pkg({ dependencies: { tb: spec, zod: "^4.4.3" } });
+	assert.match(holds(alias("npm:typebox@^1.3.0"), alias("npm:typebox@^1.4.0"), "package.json"), /Pi or typebox entries in package.json/);
+	const override = (version) => pkg({ overrides: { foo: { typebox: version } } });
+	assert.match(holds(override("1.3.27"), override("1.3.28"), "package.json"), /Pi or typebox/);
+	const bump = (zod) => pkg({ dependencies: { typebox: "^1.3.27", "@earendil-works/pi-ai": "1.4.0", zod } });
+	assert.equal(holds(bump("^4.4.3"), bump("^4.6.7"), "package.json"), null);
+});
+
+test("renames check both paths, and moving a manifest or lockfile away waits", () => {
+	const renamed = (from, to, reads = []) => ({ filename: to, previous_filename: from, status: "renamed", reads });
+	assert.match(piChange([renamed("package-lock.json", "old/package-lock.json.bak")], true), /renames package-lock.json/);
+	assert.match(piChange([renamed("apps/mobile/package.json", "apps/phone/package.json")], true), /renames apps\/mobile\/package.json/);
+	// Renamed into a lockfile name: the new path is compared from absent.
+	const into = (after) => renamed("notes.json", "package-lock.json", [{ path: "package-lock.json", before: null, after, beforeExpected: false, afterExpected: true }]);
+	assert.match(piChange([into(v3({ "node_modules/typebox": { version: "1.3.27" } }))], true), /Pi or typebox entries in package-lock.json/);
+	assert.equal(piChange([into(v3({ "node_modules/zod": { version: "4.6.7" } }))], true), null);
+	assert.match(piChange([renamed("notes.json", "package-lock.json")], true), /wasn't read/);
+	const copied = { filename: "docs/package.json.example", previous_filename: "package.json", status: "copied", reads: [{ path: "package.json", before: pkg({}), after: pkg({}), beforeExpected: true, afterExpected: true }] };
+	assert.equal(piChange([copied], true), null);
+});
+
+test("a file the diff says exists but can't be fetched makes the PR wait", () => {
+	const missing = (before, after, beforeExpected, afterExpected) =>
+		piChange([{ filename: "package-lock.json", status: "modified", reads: [{ path: "package-lock.json", before, after, beforeExpected, afterExpected }] }], true);
+	assert.match(missing(null, LOCK_AFTER, true, true), /missing where the diff says it exists/);
+	assert.match(missing(LOCK_BEFORE, null, true, true), /missing where the diff says it exists/);
+	// Added and removed files are absent on one side, as expected.
+	assert.equal(missing(null, v3({}), false, true), null);
+	assert.match(missing(LOCK_BEFORE, null, true, false), /Pi or typebox entries/);
+	assert.equal(missing(v3({ "node_modules/zod": { version: "4.6.7" } }), null, true, false), null);
 });
