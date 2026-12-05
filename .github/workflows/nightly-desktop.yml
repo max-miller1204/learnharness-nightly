@@ -12,12 +12,6 @@ on:
       dry_run:
         type: boolean
         required: true
-    secrets:
-      MAC_CSC_LINK:
-      MAC_CSC_KEY_PASSWORD:
-      APPLE_API_KEY:
-      APPLE_API_KEY_ID:
-      APPLE_API_ISSUER:
 
 permissions:
   contents: read
@@ -45,6 +39,13 @@ jobs:
             builder_args: --linux AppImage --x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
+    # The signing and notarization secrets live only in the `desktop-signing`
+    # environment, which only main may use. Only the macOS job of a publishing
+    # nightly takes it; dry runs and the other platforms run without it and
+    # read none of its secrets. A caller can't pass environment secrets in, so
+    # the environment sits here, on the job that signs. An empty name means no
+    # environment.
+    environment: ${{ matrix.platform == 'mac-arm64' && !inputs.dry_run && 'desktop-signing' || '' }}
     defaults:
       run:
         shell: bash

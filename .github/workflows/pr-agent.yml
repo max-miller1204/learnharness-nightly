@@ -37,6 +37,13 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # OPENROUTER_API_KEY lives only in the `openrouter` environment, which only
+    # main may use. A comment command runs main's copy of this workflow, so it
+    # takes the environment. A `pull_request` run uses the PR branch's copy,
+    # which the environment would refuse, so it gets no key: that path needs
+    # its own design before this workflow is turned back on. An empty name
+    # means no environment.
+    environment: ${{ github.event_name == 'issue_comment' && 'openrouter' || '' }}
     permissions:
       contents: read
       issues: write

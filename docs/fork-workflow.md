@@ -28,7 +28,7 @@ When GitHub cancels a job because no hosted runner picked it up (the macOS arm64
 
 The nightly starts only after CI passes on a push to `main`, and builds that exact commit.
 
-`.github/workflows/pr-agent.yml` runs [PR-Agent](https://github.com/The-PR-Agent/pr-agent) on every PR: an AI review and code suggestions as comments, on open and on each push. It's advisory and never blocks a merge. People with write access can also comment `/review`, `/improve`, `/describe` or `/ask ...` on a PR. It uses the `OPENROUTER_API_KEY` secret and the model in the `OPENROUTER_MODEL` repository variable (a bare OpenRouter ID such as `anthropic/claude-haiku-5.5`, which is also the default when the variable is unset). It runs with low reasoning effort.
+`.github/workflows/pr-agent.yml` runs [PR-Agent](https://github.com/The-PR-Agent/pr-agent) on every PR: an AI review and code suggestions as comments, on open and on each push. It's advisory and never blocks a merge. People with write access can also comment `/review`, `/improve`, `/describe` or `/ask ...` on a PR. It uses the `OPENROUTER_API_KEY` secret of the `openrouter` environment (see "Secrets") and the model in the `OPENROUTER_MODEL` repository variable (a bare OpenRouter ID such as `anthropic/claude-haiku-5.5`, which is also the default when the variable is unset). It runs with low reasoning effort.
 
 ## PR previews
 
@@ -127,6 +127,20 @@ gh api -i repos/max-miller1204/learnharness-nightly/vulnerability-alerts    # 20
 gh api repos/max-miller1204/learnharness-nightly/automated-security-fixes   # {"enabled":true,...}
 ```
 
+## Secrets
+
+The repository has no repository-level Actions secrets: a workflow on any branch, including one a PR or an upstream import pushes, could read those. Every secret lives in an environment whose deployment branch rule allows `main` only, and a job reads it only by declaring that environment (Settings → Environments). A job from any other branch or tag is refused before it starts.
+
+| Environment | Secrets | Jobs that use it |
+|---|---|---|
+| `desktop-signing` | `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | The macOS job of a publishing nightly (`nightly-desktop.yml`, called by `nightly.yml`). Dry runs and the Windows and Linux jobs run without it. |
+| `mobile-release` | `EXPO_TOKEN`, plus its own copies of `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | `mobile-release.yml` (one job, and a job can have only one environment) |
+| `openrouter` | `OPENROUTER_API_KEY` | The nightly's release notes (`nightly.yml`, job `feed`; without the key they fall back to the commit list) and PR-Agent's comment commands (`pr-agent.yml`) |
+| `release-signing` | `FEED_SIGNING_KEY` | The nightly's `sign` job |
+| `fork-bot` | `FORK_BOT_CLIENT_ID`, `FORK_BOT_PRIVATE_KEY` | Upstream sync, upstream PR import, issue mirror, Dependabot merges |
+
+None has required reviewers. `.github/scripts/workflow-secrets.test.cjs` (in `Lint`) fails when a job reads one of the signing, notarization or OpenRouter secrets without one of its environments, and when any workflow asks for `id-token` (GitHub OIDC) permissions. PR-Agent's automatic `pull_request` run uses the PR branch's copy of the workflow, which the `openrouter` environment refuses, so it gets no key; it needs its own design before PR-Agent is turned back on.
+
 ## One-time repository settings
 
 - **Turn on Issues** (Settings → General → Features → Issues), so picked upstream issues have somewhere to go.
@@ -134,7 +148,7 @@ gh api repos/max-miller1204/learnharness-nightly/automated-security-fixes   # {"
 - **Disable inherited workflows** that don't apply to the fork: `gh workflow disable "Desktop release"` and `gh workflow disable notify-website`. (Tags created by the nightly use the built-in token, which can't start other workflows anyway; disabling makes it explicit.)
 - **Allow merge commits** (Settings → General → Pull Requests), since upstream-derived PRs must use them.
 - **Branch protection on `main`:** require the `Check` status check, nothing else.
-- **`OPENROUTER_API_KEY`** secret for PR-Agent. It's a repository secret, which any branch's workflow can read (an accepted risk: PR-Agent runs on `pull_request`, which can't use a `main`-only environment), so keep a spending cap on the key at OpenRouter. Optional: an `OPENROUTER_MODEL` variable to change its model.
+- **The secret environments** in "Secrets" above, each with a deployment branch rule for `main` only, created before any workflow names them (GitHub creates a missing environment on first use, with no branch rule). Keep a spending cap on the OpenRouter key at OpenRouter. Optional: an `OPENROUTER_MODEL` repository variable to change the model.
 - **Allow `pull_request_target` for Dependabot auto-merge.** GitHub blocks that trigger on public repositories with no Actions event policy from 2026-12-02. One repository policy (Settings → Actions → Policies) allows it for `.github/workflows/dependabot-auto-merge.yml` only:
 
   ```sh
