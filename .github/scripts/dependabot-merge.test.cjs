@@ -170,6 +170,7 @@ const input = (over = {}) => ({
 	commits: [commit()],
 	files: [lockfile(LOCK_BEFORE, LOCK_AFTER)],
 	filesComplete: true,
+	base: { compared: "b".repeat(40), now: "b".repeat(40) },
 	checks: [check()],
 	...over,
 });
@@ -388,4 +389,40 @@ test("a file the diff says exists but can't be fetched makes the PR wait", () =>
 	assert.equal(missing(null, v3({}), false, true), null);
 	assert.match(missing(LOCK_BEFORE, null, true, false), /Pi or typebox entries/);
 	assert.equal(missing(v3({ "node_modules/zod": { version: "4.6.7" } }), null, true, false), null);
+});
+
+test("a base that moved or changed while the PR was read makes it wait", () => {
+	const moved = decide(input({ base: { compared: "b".repeat(40), now: "c".repeat(40) } }));
+	assert.equal(moved.action, "none");
+	assert.match(moved.reason, /merge base changed/);
+	assert.equal(decide(input({ base: { compared: "b".repeat(40), now: null } })).action, "none");
+	assert.equal(decide(input({ base: undefined })).action, "none");
+	const retargeted = decide(input({ prs: [pr({ base: { ref: "upstream-main" } })] }));
+	assert.match(retargeted.reason, /targets upstream-main/);
+});
+
+test("a requirement on an installed alias of typebox or Pi counts, even when the alias is unchanged", () => {
+	const viaRecord = (range) => v3({ "node_modules/tb": { name: "typebox", version: "1.3.27" }, "node_modules/foo": { version: "1.0.0", dependencies: { tb: range } } });
+	assert.match(holds(viaRecord("^1.3.0"), viaRecord("~1.3.27")), /Pi or typebox/);
+	const viaSpec = (range) => v3({ "": { dependencies: { pi: "npm:@earendil-works/pi-ai@1.4.0" } }, "node_modules/a/node_modules/b": { version: "1.0.0", peerDependencies: { pi: range } } });
+	assert.match(holds(viaSpec("^1.4.0"), viaSpec("^1.5.0")), /Pi or typebox/);
+	const v1Alias = (range) => v1({ tb: { version: "npm:typebox@1.3.27" }, a: { version: "1.0.0", requires: { tb: range } } });
+	assert.match(holds(v1Alias("^1.3.0"), v1Alias("~1.3.27")), /Pi or typebox/);
+	// The alias is declared in another file of the same PR.
+	const manifest = pkg({ dependencies: { tb: "npm:typebox@^1.3.0" } });
+	const parent = (range) => v3({ "node_modules/foo": { version: "1.0.0", dependencies: { tb: range } } });
+	assert.match(piChange([changed("package.json", manifest, manifest), changed("package-lock.json", parent("^1.3.0"), parent("~1.3.27"))], true), /Pi or typebox entries in package-lock.json/);
+	// The same requirement on an ordinary package is fine.
+	const plain = (range) => v3({ "node_modules/tb": { version: "2.0.0" }, "node_modules/foo": { version: "1.0.0", dependencies: { tb: range } } });
+	assert.equal(holds(plain("^2.0.0"), plain("~2.0.0")), null);
+});
+
+test("nested overrides are compared leaf by leaf", () => {
+	const nested = (typebox, bar) => pkg({ overrides: { foo: { typebox, bar } } });
+	assert.equal(holds(nested("1.3.27", "1.0.0"), nested("1.3.27", "1.0.1"), "package.json"), null);
+	assert.match(holds(nested("1.3.27", "1.0.0"), nested("1.3.28", "1.0.0"), "package.json"), /Pi or typebox/);
+	const under = (x) => pkg({ overrides: { typebox: { ".": "1.3.27", x } } });
+	assert.match(holds(under("1.0.0"), under("1.0.1"), "package.json"), /Pi or typebox/);
+	const selector = (v) => pkg({ overrides: { "typebox@1": v } });
+	assert.match(holds(selector("1.3.27"), selector("1.3.28"), "package.json"), /Pi or typebox/);
 });
