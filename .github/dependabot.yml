@@ -50,7 +50,7 @@ updates:
         patterns:
           - "*"
 
-  # Workflows and the composite actions.
+  # GitHub Actions used by the workflows and the composite actions.
   - package-ecosystem: github-actions
     directories:
       - "/"
