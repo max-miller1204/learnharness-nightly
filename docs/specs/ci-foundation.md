@@ -62,7 +62,7 @@ Outputs: `typecheck`, `test`, `selfhost`, `standalone` (`true`/`false`). Each ch
 
 | Class | Paths | Gates it turns on |
 |---|---|---|
-| Inert | `docs/**` except the files the app or its plugin-authoring bundle ships or the tests read (the nine `AUTHORING_DOCS` in `scripts/build-plugin-authoring.mjs`, `docs/plugin-api/**`, `docs/compaction-accounting.md` which electron-builder packages, `docs/development.md` which `tests/plugin-setup.test.ts` checks); root `*.md`; `.claude/**`; `.github/ISSUE_TEMPLATE/**`; `.github/workflows/pr-agent.yml`. A TypeScript file in these paths counts as tests only, because `tsc` checks every `.ts`. `LICENSE` is not inert: the plugin-authoring bundle copies it. | none (lint and `Check` still run) |
+| Inert | `docs/**` except the files the app or its plugin-authoring bundle ships or the tests read (the nine `AUTHORING_DOCS` in `scripts/build-plugin-authoring.mjs`, `docs/plugin-api/**`, `docs/compaction-accounting.md` which electron-builder packages, `docs/development.md` which `tests/plugin-setup.test.ts` checks); root `*.md`; `.claude/**`; `.github/ISSUE_TEMPLATE/**`. A TypeScript file in these paths counts as tests only, because `tsc` checks every `.ts`. `LICENSE` is not inert: the plugin-authoring bundle copies it. | none (lint and `Check` still run) |
 | Tests only | `tests/**` except `tests/helpers/**`, `tests/fixtures/**` and the four native renderer tests the standalone job runs | `typecheck`, `test` |
 | Everything else | any other path, including all of `.github/`, `selfhost/` (the server imports it), `plugins/`, `skills/`, `examples/`, `package*.json` | all four |
 
@@ -90,7 +90,7 @@ The classifier gets a small `node:test` suite (`.github/scripts/ci-changes.test.
 
 ### PR-Agent (`.github/workflows/pr-agent.yml`)
 
-The approved [PR-Agent on the ChatGPT plan through a self-hosted LiteLLM](https://github.com/max-miller1204/learnharness-nightly/issues/393) spec will replace this design when it is built.
+Removed on 2026-12-05 (#469): the owner deleted PR-Agent and its workflow, which is no longer among the inert paths. This section records the design as shipped.
 
 - Action pinned by image digest: `docker://pragent/pr-agent:0.50.0-github_action@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe` (latest release, 2026-11-07). The upstream docs' `@main` is not used.
 - Triggers: `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`) and `issue_comment` for `/review`, `/improve`, `/ask`. A comment runs it only when the commenter is `OWNER`, `MEMBER` or `COLLABORATOR`, so strangers on this public repo can't spend the key. Skips bot senders and PRs from forks (no secrets there).

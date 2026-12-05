@@ -14,6 +14,8 @@
 //   declares it, and must pass every one of them that workflow declares. A reusable workflow sees only what its caller passes, even in
 //   a job that declares the environment; that job's environment value then
 //   wins, and the job is checked like any other.
+// - Only nightly.yml's `feed` job (the AI release notes) takes the
+//   `openrouter` environment.
 //
 // Only expressions are read: `${{ ... }}` anywhere, and `if:` values. Text in
 // a script outside `${{ }}`, and quoted strings inside an expression, are not
@@ -35,8 +37,12 @@ const ENVIRONMENT_SECRETS = {
 	APPLE_API_KEY_ID: ["desktop-signing", "mobile-release"],
 	MAC_CSC_LINK: ["desktop-signing"],
 	MAC_CSC_KEY_PASSWORD: ["desktop-signing"],
+	// The nightly's AI release notes only (OPENROUTER_ONLY_FOR).
 	OPENROUTER_API_KEY: ["openrouter"],
 };
+
+// The one job that may take the `openrouter` environment.
+const OPENROUTER_ONLY_FOR = { workflow: "nightly.yml", job: "feed" };
 
 // Upstream's desktop release: disabled in this fork (docs/fork-workflow.md,
 // "One-time repository settings") and kept as upstream wrote it so the sync
@@ -330,6 +336,20 @@ test("the six secrets are read only by jobs in their main-only environments", ()
 	assert.deepEqual(workflowProblems(workflows()), []);
 });
 
+// Jobs other than OPENROUTER_ONLY_FOR that can run in `openrouter`.
+function openrouterProblems(files) {
+	const problems = [];
+	for (const { name, doc } of files) {
+		for (const [id, job] of Object.entries(doc?.jobs ?? {})) {
+			if (name === OPENROUTER_ONLY_FOR.workflow && id === OPENROUTER_ONLY_FOR.job) continue;
+			if (environmentResults(job?.environment).some((e) => typeof e === "string" && e.toLowerCase() === "openrouter")) {
+				problems.push(`${name} job ${id}: takes the openrouter environment, which only ${OPENROUTER_ONLY_FOR.workflow} job ${OPENROUTER_ONLY_FOR.job} uses`);
+			}
+		}
+	}
+	return problems;
+}
+
 // --- The checks catch what they guard against ---
 
 const job = (extra) => ({ "runs-on": "ubuntu-24.04", steps: [{ run: "true" }], ...extra });
@@ -421,4 +441,13 @@ test("id-token permissions are caught", () => {
 	assert.equal(idTokenProblems("w", { "id-token": "write" }).length, 1);
 	assert.equal(idTokenProblems("w", "write-all").length, 1);
 	assert.equal(idTokenProblems("w", { contents: "read", "id-token": "none" }).length, 0);
+});
+
+test("only the nightly's feed job takes the openrouter environment", () => {
+	assert.deepEqual(openrouterProblems(workflows()), []);
+	const doc = (environment) => ({ on: "push", jobs: { feed: job({ environment }) } });
+	assert.deepEqual(openrouterProblems([{ name: "nightly.yml", doc: doc("openrouter") }]), []);
+	assert.equal(openrouterProblems([{ name: "other.yml", doc: doc("OpenRouter") }]).length, 1);
+	assert.equal(openrouterProblems([{ name: "other.yml", doc: doc("${{ cond && 'openrouter' || '' }}") }]).length, 1);
+	assert.deepEqual(openrouterProblems([{ name: "other.yml", doc: doc("desktop-signing") }]), []);
 });

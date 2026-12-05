@@ -28,8 +28,6 @@ When GitHub cancels a job because no hosted runner picked it up (the macOS arm64
 
 The nightly starts only after CI passes on a push to `main`, and builds that exact commit.
 
-`.github/workflows/pr-agent.yml` runs [PR-Agent](https://github.com/The-PR-Agent/pr-agent) when someone with write access comments `/review`, `/improve`, `/describe` or `/ask ...` on a PR, and answers in comments. It's advisory and never blocks a merge. The workflow is disabled in the Actions tab; `gh workflow enable pr-agent.yml` turns it back on. It doesn't run on its own when a PR opens or gets a push: a `pull_request` run uses the PR branch's copy of the workflow, which the `openrouter` environment refuses, so that path gets no key and needs its own design. A comment runs `main`'s copy, which uses the `OPENROUTER_API_KEY` secret of the `openrouter` environment (see "Secrets") and the model in the `OPENROUTER_MODEL` repository variable (a bare OpenRouter ID such as `anthropic/claude-haiku-5.5`, which is also the default when the variable is unset). It runs with low reasoning effort.
-
 ## PR previews
 
 Every PR can have a preview build to try on your server with `lh preview <N>` before merging (design: [specs/pr-previews.md](specs/pr-previews.md); running one: [self-hosting](self-hosting.md#trying-a-pr-previews)).
@@ -68,7 +66,7 @@ Only the workflow writes mirrors, because mirrors opened under any other login a
 
 ## Fork bot (GitHub App)
 
-PRs opened with GitHub's built-in workflow token don't trigger CI, so the sync, import and issue mirror workflows authenticate as a private GitHub App installed only on this fork (design: [specs/github-app.md](specs/github-app.md)). Each run mints a token that lasts at most an hour, through the shared `.github/actions/fork-bot-token` step, which also makes it the `gh` and `git` credential for the rest of the job. Nothing expires and nothing is tied to your account. Bot PRs show the App as author and run CI, including `Check`. PR-Agent skips them (it ignores bots); comment `/review` on one when you want a review.
+PRs opened with GitHub's built-in workflow token don't trigger CI, so the sync, import and issue mirror workflows authenticate as a private GitHub App installed only on this fork (design: [specs/github-app.md](specs/github-app.md)). Each run mints a token that lasts at most an hour, through the shared `.github/actions/fork-bot-token` step, which also makes it the `gh` and `git` credential for the rest of the job. Nothing expires and nothing is tied to your account. Bot PRs show the App as author and run CI, including `Check`.
 
 The token can push branches (Contents), open, edit, close and comment on PRs (Pull requests), create and label issues (Issues), and push commits that edit `.github/workflows/*` (Workflows), on this repository only.
 
@@ -116,8 +114,6 @@ Dependabot rebases its own PRs when `main` moves, including after a Sync PR merg
 
 - `"minimatch@>=7.0.0 <11.0.1": "^11.0.1"`: alert GHSA-g3hv-75wg-m249 (globParts DoS, fixed only in 11.0.1). electron-builder's `app-builder-lib` allows minimatch `^10.2.5` and its `@electron/universal` `^9.0.3`. The version selector applies where a dependent's declared minimatch range intersects the vulnerable range, so only those two move to 11. The 3.x and 5.x copies (eslint, `@eslint/config-array`, `@eslint/eslintrc`, eslint-plugin-import, glob 7, `@electron/asar`, dir-compare, filelist) aren't vulnerable and stay as they are. A future dependency declaring a wide range such as `*` would also be forced to 11. Dev and build only: nothing ships in the app, server or asar. Remove it once electron-builder's tree allows minimatch 11 (without it, `npm ls minimatch` shows no copy in `>=7.0.0 <11.0.1`).
 
-Dependabot can't update the `docker://` PR-Agent image in `pr-agent.yml`; bump it by hand when wanted. PR-Agent skips Dependabot PRs.
-
 Once, right after the PR that added this merged, the agent turned on Dependabot alerts and security updates (Settings → Code security) and read both back:
 
 ```sh
@@ -135,7 +131,7 @@ The repository has no repository-level Actions secrets: a workflow on any branch
 |---|---|---|
 | `desktop-signing` | `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | The signed macOS job of a publishing nightly (`nightly-desktop.yml` job `package-mac-signed`, called by `nightly.yml`). Dry runs and the Windows and Linux jobs run without it. |
 | `mobile-release` | `EXPO_TOKEN`, plus its own copies of `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | `mobile-release.yml` (one job, and a job can have only one environment) |
-| `openrouter` | `OPENROUTER_API_KEY` | The nightly's release notes (`nightly.yml`, job `feed`; without the key they fall back to the commit list) and PR-Agent's comment commands (`pr-agent.yml`) |
+| `openrouter` | `OPENROUTER_API_KEY` | Only the nightly's release notes (`nightly.yml`, job `feed`; without the key they fall back to the commit list) |
 | `release-signing` | `FEED_SIGNING_KEY` | The nightly's `sign` job |
 | `fork-bot` | `FORK_BOT_CLIENT_ID`, `FORK_BOT_PRIVATE_KEY` | Upstream sync, upstream PR import, issue mirror, Dependabot merges |
 
@@ -149,6 +145,7 @@ A reusable workflow sees only the secrets its caller passes, even in a job that 
 - anything outside a job reads one;
 - any expression reads the whole `secrets` context (`toJSON(secrets)`) or a secret by a computed name (`secrets[...]`);
 - a call to a reusable workflow uses `secrets: inherit`, passes one of these secrets other than under its own name to a workflow here that declares it, or leaves out one that the called workflow declares;
+- a job other than `nightly.yml`'s `feed` takes the `openrouter` environment;
 - any workflow asks for `id-token` (GitHub OIDC) permissions.
 
 ## One-time repository settings
@@ -179,7 +176,6 @@ A reusable workflow sees only the secrets its caller passes, even in a job that 
 | `src/server/data-lock.ts` | One server per data folder |
 | `.github/workflows/ci.yml`, `.github/scripts/ci-changes.cjs`, `.github/actions/setup-deps/` | CI, its affected-only gating, and the cached install |
 | `.github/workflows/ci-runner-retry.yml`, `.github/scripts/ci-runner-retry.cjs` | Re-runs CI jobs GitHub cancelled for lack of a hosted runner |
-| `.github/workflows/pr-agent.yml` | Advisory AI review on PRs, by comment command |
 | `.github/workflows/nightly.yml`, `feed-check.yml` | Build, publish and verify nightlies |
 | `.github/workflows/selfhost-bundle.yml` | The server archive build and gates, shared by the nightly and PR previews |
 | `.github/workflows/pr-preview.yml`, `pr-preview-publish.yml` | PR preview builds, their publishing and cleanup (`lh preview` in `selfhost/src/preview.ts`) |
