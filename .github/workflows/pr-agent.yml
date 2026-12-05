@@ -5,10 +5,14 @@ name: PR-Agent
 # merge. The model is the OPENROUTER_MODEL repository variable (a bare
 # OpenRouter model ID, also meant for the AI release notes), with a default
 # when it is unset. See docs/specs/ci-foundation.md.
+#
+# Only comment commands run it. The OpenRouter key lives in the `openrouter`
+# environment, which only main may use, and a comment runs main's copy of this
+# workflow. The automatic review on open and on each push ran the PR branch's
+# copy, which the environment refuses, so it was removed; bringing it back
+# needs its own design (docs/fork-workflow.md, "Secrets").
 
 on:
-  pull_request:
-    types: [opened, reopened, ready_for_review, synchronize]
   issue_comment:
     types: [created]
 
@@ -18,32 +22,22 @@ permissions:
 jobs:
   pr-agent:
     name: PR-Agent
-    # PRs from forks get no secrets, and bots don't trigger it. A comment runs
-    # it only on a PR, only as a /command, and only from someone with write
-    # access, so strangers on this public repo can't spend the key.
+    # Bots don't trigger it. A comment runs it only on a PR, only as a
+    # /command, and only from someone with write access, so strangers on this
+    # public repo can't spend the key.
     if: >-
-      github.event.sender.type != 'Bot' && (
-        (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository) ||
-        (github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          startsWith(github.event.comment.body, '/') &&
-          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
-      )
+      github.event.sender.type != 'Bot' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     # Job-level, so a skipped plain comment never joins the group and pushes
-    # out a queued command. A new push cancels an older automatic run only.
+    # out a queued command.
     concurrency:
-      group: pr-agent-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event_name == 'pull_request' && 'auto' || github.event.comment.id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      group: pr-agent-${{ github.event.issue.number }}-${{ github.event.comment.id }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # OPENROUTER_API_KEY lives only in the `openrouter` environment, which only
-    # main may use. A comment command runs main's copy of this workflow, so it
-    # takes the environment. A `pull_request` run uses the PR branch's copy,
-    # which the environment would refuse, so it gets no key: that path needs
-    # its own design before this workflow is turned back on. An empty name
-    # means no environment.
-    environment: ${{ github.event_name == 'issue_comment' && 'openrouter' || '' }}
+    environment: openrouter
     permissions:
       contents: read
       issues: write
@@ -69,9 +63,7 @@ jobs:
           # PR-Agent's own config.reasoning_effort skips Claude models, and a
           # reasoning token budget would take precedence over this, so set none.
           OPENROUTER.REASONING_EFFORT: low
-          # No automatic /describe: it rewrites the PR title and body.
+          # Comment commands only; nothing runs on its own.
           github_action_config.auto_describe: "false"
-          github_action_config.auto_review: "true"
-          github_action_config.auto_improve: "true"
-          github_action_config.handle_push_trigger: "true"
-          github_action_config.push_commands: '["/review", "/improve"]'
+          github_action_config.auto_review: "false"
+          github_action_config.auto_improve: "false"

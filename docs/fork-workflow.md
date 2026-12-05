@@ -28,7 +28,7 @@ When GitHub cancels a job because no hosted runner picked it up (the macOS arm64
 
 The nightly starts only after CI passes on a push to `main`, and builds that exact commit.
 
-`.github/workflows/pr-agent.yml` runs [PR-Agent](https://github.com/The-PR-Agent/pr-agent) on every PR: an AI review and code suggestions as comments, on open and on each push. It's advisory and never blocks a merge. People with write access can also comment `/review`, `/improve`, `/describe` or `/ask ...` on a PR. It uses the `OPENROUTER_API_KEY` secret of the `openrouter` environment (see "Secrets") and the model in the `OPENROUTER_MODEL` repository variable (a bare OpenRouter ID such as `anthropic/claude-haiku-5.5`, which is also the default when the variable is unset). It runs with low reasoning effort.
+`.github/workflows/pr-agent.yml` runs [PR-Agent](https://github.com/The-PR-Agent/pr-agent) when someone with write access comments `/review`, `/improve`, `/describe` or `/ask ...` on a PR, and answers in comments. It's advisory and never blocks a merge. The workflow is disabled in the Actions tab; `gh workflow enable pr-agent.yml` turns it back on. It doesn't run on its own when a PR opens or gets a push: a `pull_request` run uses the PR branch's copy of the workflow, which the `openrouter` environment refuses, so that path gets no key and needs its own design. A comment runs `main`'s copy, which uses the `OPENROUTER_API_KEY` secret of the `openrouter` environment (see "Secrets") and the model in the `OPENROUTER_MODEL` repository variable (a bare OpenRouter ID such as `anthropic/claude-haiku-5.5`, which is also the default when the variable is unset). It runs with low reasoning effort.
 
 ## PR previews
 
@@ -133,13 +133,23 @@ The repository has no repository-level Actions secrets: a workflow on any branch
 
 | Environment | Secrets | Jobs that use it |
 |---|---|---|
-| `desktop-signing` | `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | The macOS job of a publishing nightly (`nightly-desktop.yml`, called by `nightly.yml`). Dry runs and the Windows and Linux jobs run without it. |
+| `desktop-signing` | `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | The signed macOS job of a publishing nightly (`nightly-desktop.yml` job `package-mac-signed`, called by `nightly.yml`). Dry runs and the Windows and Linux jobs run without it. |
 | `mobile-release` | `EXPO_TOKEN`, plus its own copies of `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | `mobile-release.yml` (one job, and a job can have only one environment) |
 | `openrouter` | `OPENROUTER_API_KEY` | The nightly's release notes (`nightly.yml`, job `feed`; without the key they fall back to the commit list) and PR-Agent's comment commands (`pr-agent.yml`) |
 | `release-signing` | `FEED_SIGNING_KEY` | The nightly's `sign` job |
 | `fork-bot` | `FORK_BOT_CLIENT_ID`, `FORK_BOT_PRIVATE_KEY` | Upstream sync, upstream PR import, issue mirror, Dependabot merges |
 
-None has required reviewers. `.github/scripts/workflow-secrets.test.cjs` (in `Lint`) fails when a job reads one of the signing, notarization or OpenRouter secrets without one of its environments, and when any workflow asks for `id-token` (GitHub OIDC) permissions. PR-Agent's automatic `pull_request` run uses the PR branch's copy of the workflow, which the `openrouter` environment refuses, so it gets no key; it needs its own design before PR-Agent is turned back on.
+None has required reviewers.
+
+A reusable workflow sees only the secrets its caller passes, even in a job that declares an environment, so `nightly.yml` passes the five signing secrets to `nightly-desktop.yml` by name. The calling job has no environment and there are no repository-level copies, so what it passes is empty; the called job's `desktop-signing` environment supplies the values, which win over passed ones.
+
+`.github/scripts/workflow-secrets.test.cjs` (in `Lint`) fails when:
+
+- a job reads one of the signing, notarization or OpenRouter secrets and its `environment:` can resolve to anything but an environment that holds it: no environment, another one, or a value the check can't work out (a variable, a context);
+- anything outside a job reads one;
+- any expression reads the whole `secrets` context (`toJSON(secrets)`) or a secret by a computed name (`secrets[...]`);
+- a call to a reusable workflow uses `secrets: inherit`, or passes one of these secrets other than under its own name to a workflow here that declares it;
+- any workflow asks for `id-token` (GitHub OIDC) permissions.
 
 ## One-time repository settings
 
@@ -169,7 +179,7 @@ None has required reviewers. `.github/scripts/workflow-secrets.test.cjs` (in `Li
 | `src/server/data-lock.ts` | One server per data folder |
 | `.github/workflows/ci.yml`, `.github/scripts/ci-changes.cjs`, `.github/actions/setup-deps/` | CI, its affected-only gating, and the cached install |
 | `.github/workflows/ci-runner-retry.yml`, `.github/scripts/ci-runner-retry.cjs` | Re-runs CI jobs GitHub cancelled for lack of a hosted runner |
-| `.github/workflows/pr-agent.yml` | Advisory AI review on PRs |
+| `.github/workflows/pr-agent.yml` | Advisory AI review on PRs, by comment command |
 | `.github/workflows/nightly.yml`, `feed-check.yml` | Build, publish and verify nightlies |
 | `.github/workflows/selfhost-bundle.yml` | The server archive build and gates, shared by the nightly and PR previews |
 | `.github/workflows/pr-preview.yml`, `pr-preview-publish.yml` | PR preview builds, their publishing and cleanup (`lh preview` in `selfhost/src/preview.ts`) |
