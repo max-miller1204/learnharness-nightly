@@ -1,0 +1,92 @@
+name: Dependabot merge
+
+# Merges Dependabot's minor and patch PRs as soon as `Check` passes, as the
+# fork bot App. Majors and anything touching Pi or typebox wait for an agent.
+# .github/scripts/dependabot-merge.cjs decides and merges. See
+# docs/specs/dependency-updates.md.
+#
+# Why a direct merge: the `main` ruleset (PR, code owner review) lists the fork
+# bot App as a bypass actor. GitHub auto-merge never uses a bypass, so it waits
+# for a review forever; a direct merge by the App does. The classic protection
+# on main still requires `Check`, which the App does not bypass. The merge names
+# the exact commit `Check` passed on, so a later push can't ride in.
+#
+# Why the App token: a merge with the built-in token pushes to main without
+# starting CI or the nightly.
+#
+# workflow_run, so GitHub always runs main's copy of this file and script. It
+# checks out main, never the PR, and runs no PR code. It needs no Actions
+# event policy (unlike pull_request_target on a public repository). The App key
+# is a secret of the main-only `fork-bot` environment (docs/fork-workflow.md).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    name: Merge or hold
+    # `workflows: [CI]` matches by name, so the path pins it to ci.yml. Only
+    # runs Dependabot started (its PR opening or its push) on its own
+    # branches in this repository; the script checks all of this again.
+    if: >-
+      github.repository == 'max-miller1204/learnharness-nightly' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    # One group per commit, so a late completion for an older commit can never
+    # replace a pending run for the PR's current head (GitHub keeps only the
+    # newest pending run in a group). Runs for the same commit (re-runs) wait
+    # for each other and are never cancelled mid-merge. A run for a commit the
+    # PR has moved past does nothing.
+    concurrency:
+      group: dependabot-merge-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: fork-bot
+      deployment: false
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    env:
+      READ_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      # main, never the PR: the token step runs main's copy of the
+      # fork-bot-token action, not one a bot PR edited.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Decide
+        id: decide
+        run: node .github/scripts/dependabot-merge.cjs --run "$RUN_ID"
+      - name: Mint the fork bot token
+        id: token
+        if: steps.decide.outputs.action != 'none'
+        uses: ./.github/actions/fork-bot-token
+        with:
+          client-id: ${{ secrets.FORK_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.FORK_BOT_PRIVATE_KEY }}
+          # Only what the merge and the auto-merge hold need. Workflows: merging
+          # a GitHub Actions bump edits .github/workflows/, which an App token
+          # may do only with this permission.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      # Reads everything again right before writing.
+      - name: Merge, or turn auto-merge off
+        if: steps.decide.outputs.action != 'none'
+        env:
+          WRITE_TOKEN: ${{ steps.token.outputs.token }}
+        run: node .github/scripts/dependabot-merge.cjs --run "$RUN_ID" --act

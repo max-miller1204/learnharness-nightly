@@ -12,6 +12,18 @@ inputs:
   private-key:
     description: The App's private key (secrets.FORK_BOT_PRIVATE_KEY, fork-bot environment)
     required: true
+  permission-contents:
+    description: Narrow the token's Contents permission (read or write). Leave every permission-* unset for all of the App's permissions.
+    required: false
+    default: ""
+  permission-pull-requests:
+    description: Narrow the token's Pull requests permission (read or write). Leave every permission-* unset for all of the App's permissions.
+    required: false
+    default: ""
+  permission-workflows:
+    description: Narrow the token's Workflows permission (write). Leave every permission-* unset for all of the App's permissions.
+    required: false
+    default: ""
 outputs:
   token:
     description: The installation token, scoped to this repository
@@ -38,6 +50,11 @@ runs:
       with:
         client-id: ${{ inputs.client-id }}
         private-key: ${{ inputs.private-key }}
+        # Empty values are ignored, so callers that set none get the App's
+        # full permissions, as before. Set any, and the token has only those.
+        permission-contents: ${{ inputs.permission-contents }}
+        permission-pull-requests: ${{ inputs.permission-pull-requests }}
+        permission-workflows: ${{ inputs.permission-workflows }}
 
     - name: Use the App token for gh and git
       shell: bash
