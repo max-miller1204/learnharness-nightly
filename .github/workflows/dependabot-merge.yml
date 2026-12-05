@@ -39,10 +39,13 @@ jobs:
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       startsWith(github.event.workflow_run.head_branch, 'dependabot/')
-    # One run per branch at a time, never cancelled mid-merge. The script reads
-    # the PR fresh, so a queued run decides on the state it finds.
+    # One group per commit, so a late completion for an older commit can never
+    # replace a pending run for the PR's current head (GitHub keeps only the
+    # newest pending run in a group). Runs for the same commit (re-runs) wait
+    # for each other and are never cancelled mid-merge. A run for a commit the
+    # PR has moved past does nothing.
     concurrency:
-      group: dependabot-merge-${{ github.event.workflow_run.head_branch }}
+      group: dependabot-merge-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -75,6 +78,12 @@ jobs:
         with:
           client-id: ${{ secrets.FORK_BOT_CLIENT_ID }}
           private-key: ${{ secrets.FORK_BOT_PRIVATE_KEY }}
+          # Only what the merge and the auto-merge hold need. Workflows: merging
+          # a GitHub Actions bump edits .github/workflows/, which an App token
+          # may do only with this permission.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
       # Reads everything again right before writing.
       - name: Merge, or turn auto-merge off
         if: steps.decide.outputs.action != 'none'

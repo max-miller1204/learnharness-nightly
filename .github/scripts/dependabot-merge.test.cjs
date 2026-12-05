@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decide, parseUpdates, updateTypeFor } = require("./dependabot-merge.cjs");
+const { decide, parseUpdates, updateTypeFor, piChange } = require("./dependabot-merge.cjs");
 
 // Commit messages copied from this repo's Dependabot PRs.
 const SINGLE = `Bump cross-spawn from 7.0.6 to 7.1.2 in /apps/mobile
@@ -107,6 +107,21 @@ test("a message without a readable block gives null", () => {
 	assert.equal(parseUpdates(message("1.0.0", "1.0.1").replace("- dependency-name: left-pad", "- dependency-name: @bad/unquoted")), null);
 });
 
+// A lockfile change shaped like #462's: the bump, plus a nested install removed.
+const lock = (packages) => JSON.stringify({ name: "x", lockfileVersion: 3, packages });
+const LOCK_BEFORE = lock({
+	"": { dependencies: { typebox: "^1.3.27" } },
+	"node_modules/terser": { version: "5.51.2" },
+	"node_modules/foo/node_modules/typescript": { version: "5.9.3" },
+	"node_modules/typebox": { version: "1.3.27" },
+});
+const LOCK_AFTER = lock({
+	"": { dependencies: { typebox: "^1.3.27" } },
+	"node_modules/terser": { version: "5.51.4" },
+	"node_modules/typebox": { version: "1.3.27" },
+});
+const lockfile = (before, after, filename = "apps/mobile/package-lock.json") => ({ filename, before, after });
+
 // A finished CI run on a Dependabot PR, as the API returns it.
 const SHA = "54a73e1e77c2d7288dfbfb15b21c105a4f0da770";
 const REPO = "max-miller1204/learnharness-nightly";
@@ -133,6 +148,7 @@ const pr = (over = {}) => ({
 	...over,
 });
 const commit = (msg = SINGLE, over = {}) => ({
+	sha: SHA,
 	author: { login: "dependabot[bot]" },
 	commit: { message: msg, verification: { verified: true } },
 	...over,
@@ -144,6 +160,8 @@ const input = (over = {}) => ({
 	run: run(),
 	prs: [pr()],
 	commits: [commit()],
+	files: [lockfile(LOCK_BEFORE, LOCK_AFTER)],
+	filesComplete: true,
 	checks: [check()],
 	...over,
 });
@@ -241,4 +259,43 @@ test("an ineligible PR with auto-merge on has it turned off, even with CI red", 
 
 test("an eligible PR with auto-merge already on still merges directly", () => {
 	assert.equal(decide(input({ prs: [pr({ auto_merge: { merge_method: "squash" } })] })).action, "merge");
+});
+
+test("the PR title is never read: a version only the title gives stays unknown", () => {
+	const msg = `Bump left-pad\n\n---\nupdated-dependencies:\n- dependency-name: left-pad\n  dependency-type: direct:production\n...\n`;
+	assert.deepEqual(parseUpdates(msg), [{ name: "left-pad", updateType: "" }]);
+	const d = decide(input({ commits: [commit(msg)], prs: [pr({ title: "Update left-pad requirement from 1.0.0 to 1.0.1" })] }));
+	assert.equal(d.action, "none");
+	assert.match(d.reason, /left-pad: unknown/);
+});
+
+test("the commit read must be the commit CI ran on and the PR's head", () => {
+	const d = decide(input({ commits: [commit(SINGLE, { sha: "e".repeat(40) })] }));
+	assert.equal(d.action, "none");
+	assert.match(d.reason, /not the commit CI ran on/);
+});
+
+test("a lockfile change that leaves Pi and typebox alone is fine, even with other nested changes", () => {
+	assert.equal(piChange([lockfile(LOCK_BEFORE, LOCK_AFTER)], true), null);
+	assert.equal(piChange([{ filename: "README.md", before: null, after: null }], true), null);
+});
+
+test("any changed Pi or typebox entry, at any depth or in any manifest, makes the PR wait", () => {
+	const nested = lock({ "node_modules/a/node_modules/typebox": { version: "1.4.0" } });
+	assert.match(piChange([lockfile(lock({}), nested)], true), /typebox entries in apps\/mobile\/package-lock.json/);
+	const pi = (v) => lock({ "node_modules/@earendil-works/pi-ai": { version: v } });
+	assert.match(piChange([lockfile(pi("1.4.0"), pi("1.4.1"), "package-lock.json")], true), /Pi or typebox entries in package-lock.json/);
+	const manifest = (v) => JSON.stringify({ peerDependencies: { "@earendil-works/pi-agent-core": v } });
+	assert.match(piChange([{ filename: "plugins/x/.sdk/package.json", before: manifest("1.4.0"), after: manifest("1.5.2") }], true), /plugins\/x\/.sdk\/package.json/);
+	const d = decide(input({ files: [lockfile(lock({}), nested)] }));
+	assert.equal(d.action, "none");
+	assert.match(d.reason, /waits for an agent: it changes Pi or typebox/);
+});
+
+test("files the check can't read, or a cut-off file list, make the PR wait", () => {
+	assert.match(piChange([lockfile("{not json", LOCK_AFTER)], true), /can't be read/);
+	assert.match(piChange([{ filename: "yarn.lock", before: null, after: null }], true), /doesn't read/);
+	assert.match(piChange([{ filename: "node_modules/typebox/index.js", before: null, after: null }], true), /changes node_modules\/typebox/);
+	assert.match(piChange([], false), /too long/);
+	assert.equal(decide(input({ filesComplete: false })).action, "none");
 });

@@ -12,11 +12,14 @@
 // token).
 //
 // Eligible means: Dependabot's own PR into the default branch, one verified
-// commit by Dependabot, every updated dependency a minor or patch update, and
-// none of them Pi (`@earendil-works/*`) or typebox. The update types follow
-// dependabot/fetch-metadata v3.1.0 (src/dependabot/update_metadata.ts), with
-// one difference: a dependency whose type can't be worked out makes the PR
-// ineligible instead of being ignored.
+// commit by Dependabot that is the PR's head and the commit CI ran on, every
+// updated dependency a minor or patch update, and no Pi (`@earendil-works/*`)
+// or typebox entry changed anywhere in the PR's package.json or lockfiles.
+// Everything comes from the signed commit and the PR's files, never from the
+// PR title or body, which anyone with write access can edit. The update types
+// follow dependabot/fetch-metadata v3.1.0 (src/dependabot/update_metadata.ts)
+// without its PR-title fallback, and a dependency whose type can't be worked
+// out makes the PR ineligible instead of being ignored.
 
 const DEPENDABOT = "dependabot[bot]";
 // GitHub Actions, the app that reports CI's `Check` (the classic protection on
@@ -68,14 +71,14 @@ function updatedDependencies(message) {
 }
 
 // [{ name, updateType }] for a Dependabot commit, or null when it can't be read.
-function parseUpdates(message, title = "") {
+// Reads only the commit message (signed), never the PR title.
+function parseUpdates(message) {
 	const deps = updatedDependencies(message);
 	if (!deps) return null;
 	const updateRe = /\b[Uu]pdate .* requirement from \S*? ?(?<from>v?\d\S*) to \S*? ?(?<to>v?\d\S*)/;
 	const bump = /^Bumps .* from (?<from>v?\d[^ ]*) to (?<to>v?\d[^ ]*)\.$/m.exec(message);
 	const update = updateRe.exec(message.split("\n")[0]);
-	const titleUpdate = !bump && !update && title ? updateRe.exec(title) : null;
-	const one = bump?.groups ?? update?.groups ?? titleUpdate?.groups ?? {};
+	const one = bump?.groups ?? update?.groups ?? {};
 	// "Updates `name` from A to B" lines, one per dependency in a multi-update PR.
 	const listed = new Map();
 	for (const m of message.matchAll(/^Updates `(?<name>\S+)` (from (?<from>\S+) )?to (?<to>\S+)$/gm)) {
@@ -95,13 +98,76 @@ function parseUpdates(message, title = "") {
 	});
 }
 
+// Manifests and lockfiles whose Pi and typebox entries are compared. Any other
+// lockfile format is not read, so a change to one makes the PR wait.
+const MANIFEST = /(^|\/)package\.json$/;
+const LOCKFILE = /(^|\/)(package-lock|npm-shrinkwrap)\.json$/;
+const UNREAD_LOCKFILE = /(^|\/)(yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
+const DEP_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides"];
+const PI_PATH = /(^|\/)node_modules\/(@earendil-works\/[^/]+|typebox)$/;
+
+function json(text) {
+	if (text == null) return {};
+	try {
+		return JSON.parse(text);
+	} catch {
+		return null;
+	}
+}
+
+// The Pi and typebox entries of a package.json or lockfile, as one comparable
+// object, or null when the file can't be read.
+function piEntries(filename, text) {
+	const doc = json(text);
+	if (doc === null || typeof doc !== "object") return null;
+	const picked = {};
+	if (MANIFEST.test(filename)) {
+		for (const field of DEP_FIELDS) {
+			for (const [name, value] of Object.entries(doc[field] ?? {})) {
+				if (NEEDS_AGENT(name)) picked[`${field}:${name}`] = value;
+			}
+		}
+	} else {
+		for (const [key, value] of Object.entries(doc.packages ?? {})) if (PI_PATH.test(key)) picked[`packages:${key}`] = value;
+		for (const [name, value] of Object.entries(doc.dependencies ?? {})) if (NEEDS_AGENT(name)) picked[`dependencies:${name}`] = value;
+	}
+	return picked;
+}
+
+const stable = (value) => JSON.stringify(value, (_, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
+
+// files: the PR's changed files, each { filename, previous_filename?, before,
+// after } with the text at the merge base and at the head (null when absent).
+// filesComplete: false when GitHub's file list was cut off.
+// Returns why the files touch Pi or typebox (or can't be checked), or null.
+function piChange(files, filesComplete) {
+	if (!filesComplete) return "its file list is too long to check for Pi and typebox";
+	for (const file of files) {
+		for (const name of [file.filename, file.previous_filename].filter(Boolean)) {
+			if (/(^|\/)(@earendil-works|typebox)(\/|$)/.test(name)) return `it changes ${name}`;
+			if (UNREAD_LOCKFILE.test(name)) return `it changes ${name}, a lockfile this check doesn't read`;
+		}
+		if (!MANIFEST.test(file.filename) && !LOCKFILE.test(file.filename)) continue;
+		const before = piEntries(file.filename, file.before);
+		const after = piEntries(file.filename, file.after);
+		if (before === null || after === null) return `${file.filename} can't be read to check for Pi and typebox`;
+		if (stable(before) !== stable(after)) return `it changes Pi or typebox entries in ${file.filename}`;
+	}
+	return null;
+}
+
 // Why a PR has to wait for an agent, or null when it may merge on its own.
-function ineligibility({ pr, commits }) {
+function ineligibility({ run, pr, commits, files = [], filesComplete = false }) {
 	if (commits.length !== 1) return `it has ${commits.length} commits, not Dependabot's one`;
 	const [commit] = commits;
+	// The commit read here must be the one CI ran on and the PR's head, so its
+	// metadata can't be applied to another commit.
+	if (commit.sha !== run.head_sha || commit.sha !== pr.head?.sha) return `its commit ${commit.sha} is not the commit CI ran on (${run.head_sha})`;
 	if (commit.author?.login !== DEPENDABOT) return `its commit is by ${commit.author?.login ?? "an unknown author"}, not Dependabot`;
 	if (!commit.commit?.verification?.verified) return "its commit signature is not verified";
-	const updates = parseUpdates(commit.commit.message ?? "", pr.title);
+	const changed = piChange(files, filesComplete);
+	if (changed) return changed;
+	const updates = parseUpdates(commit.commit.message ?? "");
 	if (!updates) return "its commit message has no readable updated-dependencies block";
 	const pi = updates.filter((u) => NEEDS_AGENT(u.name)).map((u) => u.name);
 	if (pi.length) return `it touches Pi or typebox (${pi.join(", ")})`;
@@ -113,9 +179,10 @@ function ineligibility({ pr, commits }) {
 }
 
 // run: the finished CI run. prs: the open PRs from its branch. commits: the
-// PR's commits. checks: the latest `Check` check runs on the run's head commit.
+// PR's commits. files and filesComplete: see piChange. checks: the latest
+// `Check` check runs on the run's head commit.
 // Returns { action: "merge" | "hold" | "none", reason, pr? , sha? }.
-function decide({ repo, defaultBranch, run, prs, commits = [], checks = [] }) {
+function decide({ repo, defaultBranch, run, prs, commits = [], files = [], filesComplete = false, checks = [] }) {
 	const none = (reason) => ({ action: "none", reason });
 	if (run.status !== "completed") return none(`the CI run is ${run.status}`);
 	if (run.event !== "pull_request") return none(`the CI run came from ${run.event}, not a pull request`);
@@ -131,7 +198,7 @@ function decide({ repo, defaultBranch, run, prs, commits = [], checks = [] }) {
 	if (pr.base?.ref !== defaultBranch) return none(`#${pr.number} targets ${pr.base?.ref}, not ${defaultBranch}`);
 	if (pr.head?.sha !== run.head_sha) return none(`#${pr.number} has moved on to ${pr.head?.sha}; that commit's CI run decides`);
 
-	const why = ineligibility({ pr, commits });
+	const why = ineligibility({ run, pr, commits, files, filesComplete });
 	if (why) {
 		if (pr.auto_merge) return { action: "hold", reason: `waits for an agent: ${why}; turning auto-merge off`, pr: pr.number, nodeId: pr.node_id };
 		return none(`waits for an agent: ${why}`);
@@ -160,6 +227,22 @@ async function api(path, { method = "GET", token, body } = {}) {
 	return response.status === 204 ? null : response.json();
 }
 
+// A file's text at a commit, or null when it doesn't exist there.
+async function raw(repo, filePath, ref, token) {
+	const encoded = filePath.split("/").map(encodeURIComponent).join("/");
+	const response = await fetch(`https://api.github.com/repos/${repo}/contents/${encoded}?ref=${ref}`, {
+		headers: {
+			accept: "application/vnd.github.raw+json",
+			authorization: `Bearer ${token}`,
+			"x-github-api-version": "2022-11-28",
+			"user-agent": "dependabot-merge",
+		},
+	});
+	if (response.status === 404) return null;
+	if (!response.ok) throw new Error(`GET contents ${filePath}@${ref}: ${response.status} ${await response.text()}`);
+	return response.text();
+}
+
 async function read(repo, runId, token) {
 	const [owner] = repo.split("/");
 	const { default_branch: defaultBranch } = await api(`/repos/${repo}`, { token });
@@ -169,7 +252,30 @@ async function read(repo, runId, token) {
 	const query = new URLSearchParams({ state: "open", head: `${owner}:${run.head_branch}`, per_page: "10" });
 	input.prs = await api(`/repos/${repo}/pulls?${query}`, { token });
 	if (input.prs.length !== 1) return input;
-	input.commits = await api(`/repos/${repo}/pulls/${input.prs[0].number}/commits?per_page=100`, { token });
+	const [pr] = input.prs;
+	input.commits = await api(`/repos/${repo}/pulls/${pr.number}/commits?per_page=100`, { token });
+	// What the PR changes is the diff from the merge base, as a squash merge applies it.
+	const { merge_base_commit: base } = await api(`/repos/${repo}/compare/${pr.base.sha}...${pr.head.sha}`, { token });
+	const listed = [];
+	for (let page = 1; page <= 30; page++) {
+		const batch = await api(`/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`, { token });
+		listed.push(...batch);
+		if (batch.length < 100) break;
+	}
+	// The list stops at 3000 files; a list that doesn't match the PR's own count
+	// is treated as incomplete.
+	const { changed_files: changed } = await api(`/repos/${repo}/pulls/${pr.number}`, { token });
+	input.filesComplete = listed.length < 3000 && listed.length === changed;
+	input.files = [];
+	for (const file of listed) {
+		const watched = MANIFEST.test(file.filename) || LOCKFILE.test(file.filename);
+		input.files.push({
+			filename: file.filename,
+			previous_filename: file.previous_filename,
+			before: watched && file.status !== "added" ? await raw(repo, file.previous_filename ?? file.filename, base.sha, token) : null,
+			after: watched && file.status !== "removed" ? await raw(repo, file.filename, pr.head.sha, token) : null,
+		});
+	}
 	const checks = new URLSearchParams({ check_name: CHECK, filter: "latest", per_page: "100" });
 	input.checks = (await api(`/repos/${repo}/commits/${run.head_sha}/check-runs?${checks}`, { token })).check_runs;
 	return input;
@@ -215,7 +321,7 @@ async function main(argv) {
 	return decision;
 }
 
-module.exports = { decide, parseUpdates, updateTypeFor, ineligibility };
+module.exports = { decide, parseUpdates, updateTypeFor, ineligibility, piChange };
 
 if (require.main === module) {
 	main(process.argv.slice(2)).catch((error) => {
