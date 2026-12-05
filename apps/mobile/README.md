@@ -13,7 +13,7 @@ npm start
 
 ## Release
 
-**Phone builds and updates come only from the [Mobile release workflow](../../.github/workflows/mobile-release.yml) on main, never from a laptop.** It needs `EXPO_TOKEN` (a limited Expo token with the Developer role) in the `mobile-release` environment, which only main may use, and the Apple key secrets `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. iOS only for now. [Spec](../../docs/specs/mobile-auto-updates.md)
+**Phone builds and updates come only from the [Mobile release workflow](../../.github/workflows/mobile-release.yml) on main, never from a laptop.** It needs `EXPO_TOKEN` (a limited Expo token with the Developer role) in the `mobile-release` environment, which only main may use, and the Apple key secrets `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER` in that same environment (copies of the ones in `desktop-signing`; see [fork workflow, Secrets](../../docs/fork-workflow.md#secrets)). iOS only for now. [Spec](../../docs/specs/mobile-auto-updates.md)
 
 - **A merge to main** that changes `apps/mobile/`, `src/client-protocol/`, `src/core/`, `build/icon.png` or `public/fonts/cmunbx.ttf` publishes an OTA update on the `production` channel when the newest TestFlight build is processed by Apple, under 90 days old, and has the same native fingerprint. The phone downloads it on one launch and runs it on the next. Otherwise the run fails and says what to press. A merge never starts a build.
 - **A native change** (any other fingerprint) needs a new build: press **Run workflow** on main with mode `build`. It starts one build on Expo's servers and sends it to TestFlight, and refuses while another build is running. Once Apple has processed it, the next merge publishes OTAs for it.

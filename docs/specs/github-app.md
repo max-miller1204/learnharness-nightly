@@ -70,7 +70,7 @@ These are the only two workflows that use `FORK_BOT_TOKEN` (checked with a repo-
 
 ### Triggering CI on bot PRs
 
-Pushes and PRs made with an App installation token trigger workflows (only the built-in `GITHUB_TOKEN` is exempt), so `ci.yml` and the required `Check` still run on Sync and imported PRs. The PR author becomes `<app-name>[bot]`. PR-Agent skips them (decision 7).
+Pushes and PRs made with an App installation token trigger workflows (only the built-in `GITHUB_TOKEN` is exempt), so `ci.yml` and the required `Check` still run on Sync and imported PRs. The PR author becomes `<app-name>[bot]`.
 
 ### Docs
 
