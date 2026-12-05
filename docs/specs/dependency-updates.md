@@ -54,7 +54,7 @@ Groups, in order (a dependency joins the first group it matches):
 | `actions-major` | `update-types: [major]`, `group-by: dependency-name` |
 | `actions-security` | `applies-to: security-updates` |
 
-Pinning works as it is today. Actions on a major tag (`actions/checkout@v7`) get a PR only when a new major tag exists. SHA-pinned actions with a version comment (`actions/create-github-app-token@<sha> # v3.3.0` in `.github/actions/fork-bot-token`) get the SHA and comment updated together. The PR-Agent image (`docker://pragent/pr-agent:...@sha256:...`) isn't supported by Dependabot (GitHub's docs: only repository-syntax actions). It stays manual, and a comment in `pr-agent.yml` and a line in `docs/fork-workflow.md` say so.
+Pinning works as it is today. Actions on a major tag (`actions/checkout@v7`) get a PR only when a new major tag exists. SHA-pinned actions with a version comment (`actions/create-github-app-token@<sha> # v3.3.0` in `.github/actions/fork-bot-token`) get the SHA and comment updated together. The PR-Agent image (`docker://pragent/pr-agent:...@sha256:...`) isn't supported by Dependabot (GitHub's docs: only repository-syntax actions). It stayed manual, with a comment in `pr-agent.yml` and a line in `docs/fork-workflow.md`, until PR-Agent was removed (#469).
 
 Changing `.github/dependabot.yml` needs no GitHub App or extra permission. It's an ordinary file in a PR, and it isn't under `.github/workflows/`. Dependabot reads it from `main` only, so version updates start once this PR merges.
 
@@ -78,7 +78,7 @@ The `pi` PR arrives red by design. An agent finishes it: after `npm install` at 
 
 ## Merge gate for bot PRs
 
-Bot PRs get full CI and the required `Check` (CI uses no secrets, so Dependabot's restricted runs are enough). PR-Agent skips them because it ignores bots.
+Bot PRs get full CI and the required `Check` (CI uses no secrets, so Dependabot's restricted runs are enough).
 
 | PR | Gate |
 |---|---|

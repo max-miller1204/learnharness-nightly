@@ -51,7 +51,6 @@ const INERT = [
 	/^\.mcp\.json$/,
 	/^\.codex\//,
 	/^\.github\/ISSUE_TEMPLATE\//,
-	/^\.github\/workflows\/pr-agent\.yml$/,
 ];
 
 // The standalone job runs these tests natively on each OS, and the e2e suite

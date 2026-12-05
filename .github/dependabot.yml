@@ -50,8 +50,7 @@ updates:
         patterns:
           - "*"
 
-  # Workflows and the composite actions. Dependabot can't update the docker://
-  # PR-Agent image in pr-agent.yml; that one is bumped by hand.
+  # Workflows and the composite actions.
   - package-ecosystem: github-actions
     directories:
       - "/"
