@@ -11,7 +11,7 @@
 // - No call to a reusable workflow uses `secrets: inherit`, which hands it
 //   every secret. A call may pass one of these secrets on only under its own
 //   name (`NAME: ${{ secrets.NAME }}`), to a workflow in this repository that
-//   declares it. A reusable workflow sees only what its caller passes, even in
+//   declares it, and must pass every one of them that workflow declares. A reusable workflow sees only what its caller passes, even in
 //   a job that declares the environment; that job's environment value then
 //   wins, and the job is checked like any other.
 //
@@ -269,6 +269,21 @@ function workflowProblems(files) {
 			// A pass-through under a call's own name is not a read here; the
 			// called workflow's jobs are checked where they read it.
 			let checked = job;
+			// A call to a workflow here must pass on, by name, every one of these
+			// secrets it declares: one left out reads as empty in the called job,
+			// which then signs or calls OpenRouter without it.
+			const calls = typeof job?.uses === "string" && /^\.\/\.github\/workflows\/([^/@]+)$/.exec(job.uses);
+			const called = calls && byName.get(calls[1]);
+			if (called) {
+				const passed = new Set(
+					Object.entries(job.secrets && typeof job.secrets === "object" ? job.secrets : {})
+						.filter(([key, value]) => passedOn(key, value))
+						.map(([key]) => key.toUpperCase()),
+				);
+				for (const secret of declaredSecrets(called)) {
+					if (secret in ENVIRONMENT_SECRETS && !passed.has(secret)) problems.push(`${where}: doesn't pass ${secret} to ${job.uses}, which declares it`);
+				}
+			}
 			if (job?.uses && job.secrets && typeof job.secrets === "object") {
 				const local = /^\.\/\.github\/workflows\/([^/@]+)$/.exec(job.uses);
 				const callee = local && byName.get(local[1]);
@@ -385,17 +400,21 @@ test("calls pass these secrets on only by name, to a local workflow that declare
 	const uses = "./.github/workflows/callee.yml";
 	assert.deepEqual(run({ uses, secrets: { MAC_CSC_LINK: "${{ secrets.MAC_CSC_LINK }}" } }), []);
 	assert.deepEqual(run({ uses, secrets: { mac_csc_link: "${{ Secrets.Mac_Csc_Link }}" } }), []);
-	assert.match(run({ uses, secrets: "inherit" })[0], /secrets: inherit/);
-	assert.match(run({ uses: "o/r/.github/workflows/x.yml@v1", secrets: "inherit" })[0], /secrets: inherit/);
-	assert.match(run({ uses, secrets: { MAC_CSC_KEY_PASSWORD: "${{ secrets.MAC_CSC_KEY_PASSWORD }}" } })[0], /doesn't declare/);
-	assert.match(run({ uses: "o/r/.github/workflows/x.yml@v1", secrets: { MAC_CSC_LINK: "${{ secrets.MAC_CSC_LINK }}" } })[0], /not a workflow in this repository/);
+	assert.match(run({ uses, secrets: "inherit" }).join("\n"), /secrets: inherit/);
+	assert.match(run({ uses: "o/r/.github/workflows/x.yml@v1", secrets: "inherit" }).join("\n"), /secrets: inherit/);
+	assert.match(run({ uses, secrets: { MAC_CSC_KEY_PASSWORD: "${{ secrets.MAC_CSC_KEY_PASSWORD }}" } }).join("\n"), /doesn't declare/);
+	assert.match(run({ uses: "o/r/.github/workflows/x.yml@v1", secrets: { MAC_CSC_LINK: "${{ secrets.MAC_CSC_LINK }}" } }).join("\n"), /not a workflow in this repository/);
 	// Renamed, conditional or passed as an input: a read in a job without an environment.
-	assert.match(run({ uses, secrets: { OTHER: "${{ secrets.MAC_CSC_LINK }}" } })[0], /reads MAC_CSC_LINK/);
-	assert.match(run({ uses, secrets: { MAC_CSC_LINK: "${{ !inputs.dry_run && secrets.MAC_CSC_LINK || '' }}" } })[0], /reads MAC_CSC_LINK/);
-	assert.match(run({ uses, with: { key: "${{ secrets.MAC_CSC_LINK }}" } })[0], /reads MAC_CSC_LINK/);
+	assert.match(run({ uses, secrets: { OTHER: "${{ secrets.MAC_CSC_LINK }}" } }).join("\n"), /reads MAC_CSC_LINK/);
+	assert.match(run({ uses, secrets: { MAC_CSC_LINK: "${{ !inputs.dry_run && secrets.MAC_CSC_LINK || '' }}" } }).join("\n"), /reads MAC_CSC_LINK/);
+	assert.match(run({ uses, with: { key: "${{ secrets.MAC_CSC_LINK }}" } }).join("\n"), /reads MAC_CSC_LINK/);
+	// Every one of the six the callee declares must be passed on by name.
+	assert.match(run({ uses }).join("\n"), /doesn't pass MAC_CSC_LINK/);
+	assert.match(run({ uses, secrets: { OTHER: "x" } }).join("\n"), /doesn't pass MAC_CSC_LINK/);
+	assert.match(run({ uses, secrets: { MAC_CSC_LINK: "${{ !inputs.dry_run && secrets.MAC_CSC_LINK || '' }}" } }).join("\n"), /doesn't pass MAC_CSC_LINK/);
 	// The called job is held to the same rule.
 	callee.jobs.sign.environment = "${{ inputs.sign && 'desktop-signing' || '' }}";
-	assert.match(run({ uses, secrets: { MAC_CSC_LINK: "${{ secrets.MAC_CSC_LINK }}" } })[0], /callee.yml job sign: reads MAC_CSC_LINK/);
+	assert.match(run({ uses, secrets: { MAC_CSC_LINK: "${{ secrets.MAC_CSC_LINK }}" } }).join("\n"), /callee.yml job sign: reads MAC_CSC_LINK/);
 });
 
 test("id-token permissions are caught", () => {

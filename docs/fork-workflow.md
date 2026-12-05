@@ -148,7 +148,7 @@ A reusable workflow sees only the secrets its caller passes, even in a job that 
 - a job reads one of the signing, notarization or OpenRouter secrets and its `environment:` can resolve to anything but an environment that holds it: no environment, another one, or a value the check can't work out (a variable, a context);
 - anything outside a job reads one;
 - any expression reads the whole `secrets` context (`toJSON(secrets)`) or a secret by a computed name (`secrets[...]`);
-- a call to a reusable workflow uses `secrets: inherit`, or passes one of these secrets other than under its own name to a workflow here that declares it;
+- a call to a reusable workflow uses `secrets: inherit`, passes one of these secrets other than under its own name to a workflow here that declares it, or leaves out one that the called workflow declares;
 - any workflow asks for `id-token` (GitHub OIDC) permissions.
 
 ## One-time repository settings
